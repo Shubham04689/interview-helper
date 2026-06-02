@@ -1,0 +1,39 @@
+# GhostOverlay — GPU-Accelerated Ultimate Speed Edition
+# Install with: pip install -r requirements.txt
+
+# GUI
+PyQt5>=5.15.9
+
+# Screen capture
+mss>=9.0.1
+
+# OCR — primary (GPU-accelerated, auto-falls back to CPU)
+# Install CUDA build of torch first for GPU support:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+# Then:
+easyocr>=1.7.1
+
+# OCR — fallback (Tesseract wrapper, used if EasyOCR unavailable)
+pytesseract>=0.3.10
+
+# Image processing
+Pillow>=10.0.0
+numpy>=1.26.0
+
+# HTTP (all providers)
+requests>=2.31.0
+
+# Global hotkey / Ctrl detection + mouse click detection
+keyboard>=0.13.5
+mouse>=0.7.1
+
+# ── Cloud AI SDKs ─────────────────────────────────────────
+
+# Groq (ultra-fast inference) — RECOMMENDED
+groq>=1.1.0
+
+# Mistral AI v2 SDK
+mistralai>=1.0.0
+
+# ── No extra package needed for Ollama / LM Studio ────────
+# Both use standard HTTP REST endpoints (requests library).

@@ -1,0 +1,57 @@
+[
+  {
+    "theme": "ML model deployment / production",
+    "question_triggers": ["deploy", "production", "model deployment", "mlops", "monitoring"],
+    "story": "At Unicharm India, I was responsible for deploying and maintaining ML models in production. The challenge was that models would drift over time as production data patterns shifted. I set up automated performance monitoring that tracked key metrics daily and triggered retraining cycles when accuracy dropped below threshold. I containerised the models with Docker, deployed to GCP Cloud Run, and built a CI/CD pipeline via GitHub Actions so every retrained model went through automated evaluation before replacing the live version. This eliminated manual intervention for routine model updates and kept production accuracy stable."
+  },
+  {
+    "theme": "Feature engineering / data preprocessing",
+    "question_triggers": ["feature engineering", "data preprocessing", "data pipeline", "pandas", "numpy"],
+    "story": "On the Stock Prediction project, raw OHLCV data alone wasn't giving the LSTM model enough signal. I engineered technical indicator features — RSI, MACD, Bollinger Bands — using Pandas, then added lag features and rolling window statistics to capture temporal patterns. I also handled missing data from market holidays and normalised features per-ticker to prevent scale dominance. After feature engineering, model RMSE on the validation set dropped by around 22% compared to the baseline with raw prices only."
+  },
+  {
+    "theme": "REST API development and integration",
+    "question_triggers": ["api", "fastapi", "rest", "integration", "backend", "endpoint"],
+    "story": "For the Autonomous Research Agent project, I needed to expose multiple agent capabilities — RAG queries, stock predictions, report generation — as a unified REST API. I built this with FastAPI, using Pydantic models for strict input validation and async endpoints to handle concurrent requests without blocking. I integrated PostgreSQL via SQLAlchemy for context storage and deployed the whole stack to GCP Cloud Run. The API handled real-time inference requests with sub-second response times for most query types."
+  },
+  {
+    "theme": "Cross-functional collaboration",
+    "question_triggers": ["collaborate", "cross-functional", "team", "product", "stakeholder", "communication"],
+    "story": "At Unicharm India, I worked closely with the product and backend teams to integrate AI models into existing business workflows. The product team had requirements in business language — I translated those into technical specs, built the ML pipeline, then worked with backend engineers to expose it via REST APIs they could consume. I ran weekly syncs to demo progress and gather feedback early, which prevented major rework. One integration that would have taken 3 weeks was delivered in 10 days because of that tight feedback loop."
+  },
+  {
+    "theme": "LLM fine-tuning",
+    "question_triggers": ["fine-tuning", "fine tune", "lora", "qlora", "peft", "llm training", "mistral", "llama"],
+    "story": "I fine-tuned Llama-3 and Mistral-7B for structured tool calling using LoRA and QLoRA via Hugging Face PEFT. The main challenge was that base models would generate malformed JSON in function call outputs. I curated a domain-specific instruction dataset with function-call schemas, applied QLoRA to fit training on available GPU memory, and evaluated against GPT-4o on tool-use benchmarks. The fine-tuned Mistral-7B achieved 18% better function call precision than the GPT-4o baseline on our internal test set, at a fraction of the inference cost."
+  },
+  {
+    "theme": "Anomaly detection",
+    "question_triggers": ["anomaly", "anomaly detection", "outlier", "monitoring", "alert"],
+    "story": "At Unicharm India, I built an anomaly detection system for production data streams. I used an isolation forest model trained on historical production metrics, with a sliding window approach to detect point and contextual anomalies in real time. When an anomaly was detected, the system triggered an automated corrective response via a REST API call to the relevant service. This reduced the time from anomaly occurrence to corrective action from hours of manual monitoring to under 2 minutes."
+  },
+  {
+    "theme": "Code review / coding standards",
+    "question_triggers": ["code review", "coding standards", "best practices", "clean code", "maintainability"],
+    "story": "At Unicharm India, I introduced a structured code review process for the AI team. I set up pre-commit hooks for linting and type checking, wrote internal guidelines for FastAPI project structure and model serving patterns, and made code reviews mandatory before any model or API change went to production. Within two months, production bugs from untested edge cases dropped noticeably and onboarding new team members became faster because the codebase was more consistent and documented."
+  },
+  {
+    "theme": "Handling a difficult technical problem",
+    "question_triggers": ["difficult", "challenging", "hardest", "toughest", "problem you solved", "obstacle"],
+    "story": "The hardest technical problem I faced was on the multi-agent content platform. The orchestration agent would occasionally enter a deadlock state where two agents were waiting on each other's outputs. I debugged this by adding structured logging to every agent handoff, which revealed a circular dependency in the task graph. I redesigned the agent communication to use an async message queue with explicit dependency resolution, similar to a topological sort, before execution. After the fix, the platform ran 200+ automated content jobs without a single deadlock."
+  },
+  {
+    "theme": "Strengths",
+    "question_triggers": ["strength", "what are you good at", "best at", "excel"],
+    "story": "My strongest area is taking an AI/ML idea from prototype to production. I can design the model, build the FastAPI backend, containerise with Docker, deploy to GCP, and set up CI/CD — end to end. At Unicharm India and on freelance projects, this full-stack AI ownership meant I could deliver working systems faster than teams that had to hand off between specialists. I also have a strong habit of writing clean, reviewed code, which has made my deployments reliable and easy to maintain."
+  },
+  {
+    "theme": "Weakness",
+    "question_triggers": ["weakness", "improve", "area of growth", "not good at"],
+    "story": "I used to underestimate documentation — I'd build something solid but not document it thoroughly, which created friction when others needed to use or extend it. I recognised this after a handoff at Unicharm where a colleague spent extra time understanding an API I'd built. Since then I've made documentation a first-class deliverable: docstrings, README files, and API schema docs are part of every PR. It's improved team velocity noticeably."
+  },
+  {
+    "theme": "Why this role / why this company",
+    "question_triggers": ["why this role", "why us", "why do you want", "what interests you", "motivation"],
+    "story": "This role is a direct match for what I've been doing — Python development with AI/ML at the core, FastAPI backends, model deployment, REST API integration, and cross-functional collaboration. What specifically interests me is the production ML focus — deploying models that actually run in business systems, not just research prototypes. That's exactly what I've been doing at Unicharm India and on my freelance projects, so I can contribute from day one without a ramp-up period."
+  }
+]

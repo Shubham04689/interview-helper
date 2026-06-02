@@ -1,0 +1,62 @@
+[
+  {
+    "name": "Autonomous AI Content Orchestration Platform",
+    "stack": "Python, FastAPI, LangChain, n8n, Hugging Face, Stable Diffusion, ChromaDB, Docker, REST APIs",
+    "duration": "Mar 2024 – Present",
+    "description": "Multi-agent content automation platform with generation, validation, orchestration, and publishing agents.",
+    "highlights": [
+      "Architected multi-agent system using structured prompt logic and tool calling — generation, validation, orchestration, and publishing agents",
+      "Built FastAPI REST API layer to expose orchestration endpoints; containerised full stack with Docker for production deployment",
+      "Built event-driven workflows in n8n with webhooks, retries, and failure handling; integrated Google Drive, YouTube, and Notion",
+      "Implemented LangChain agent reasoning, memory, and task chaining for contextual decision-making",
+      "Generated multimodal outputs (text, images, audio) via Stable Diffusion and Hugging Face TTS"
+    ],
+    "challenges": "Coordinating multiple agents without circular dependencies and ensuring consistent structured outputs across LLM calls",
+    "outcomes": "End-to-end automated content pipeline reducing manual content production effort significantly; deployed on GCP with Docker"
+  },
+  {
+    "name": "Autonomous Research Agent — QA Analysis, Stock Prediction & Content Automation",
+    "stack": "Python, LangChain, LangGraph, GPT-4o, FAISS, ChromaDB, Yahoo Finance API, Stable Diffusion, n8n, FastAPI, Docker, GCP",
+    "duration": "Jan 2025 – Present",
+    "description": "LangGraph-based research agent that autonomously retrieves, synthesises, and answers financial questions via RAG pipelines.",
+    "highlights": [
+      "Built Research Agent with LangGraph that autonomously retrieves and synthesises financial data via RAG pipelines",
+      "Designed QA Analysis module — ingests earnings reports and filings, embeds into FAISS/ChromaDB, answers analyst queries with source attribution",
+      "Developed Stock Price Prediction pipeline using LSTM + transformer models on OHLCV data with RSI, MACD, and Bollinger Band features",
+      "Connected prediction and QA agents to generate unified market research reports combining quantitative forecasts with document analysis",
+      "Exposed all agent capabilities as REST API endpoints via FastAPI; deployed to GCP Cloud Run with CI/CD via GitHub Actions"
+    ],
+    "challenges": "Synchronising async LangGraph agent state with real-time financial data streams and maintaining retrieval accuracy across large document corpora",
+    "outcomes": "Fully automated financial research pipeline deployed on GCP Cloud Run; CI/CD via GitHub Actions"
+  },
+  {
+    "name": "LLM Fine-Tuning for Tool Calling & Function Execution",
+    "stack": "Python, PyTorch, Hugging Face Transformers, PEFT (LoRA/QLoRA), FastAPI, PostgreSQL, Docker, GCP Vertex AI",
+    "duration": "2024 – Present",
+    "description": "Fine-tuned open-source LLMs (Llama-3, Mistral-7B) for improved tool calling and structured function execution accuracy.",
+    "highlights": [
+      "Fine-tuned Llama-3 and Mistral-7B using LoRA and QLoRA via Hugging Face PEFT to improve tool calling and structured function execution",
+      "Curated and preprocessed domain-specific instruction datasets with function-call schemas; performed feature engineering for consistent JSON-structured outputs",
+      "Evaluated model performance against baseline GPT-4o on tool-use benchmarks — achieved 18% improvement in function call precision on internal test sets",
+      "Deployed fine-tuned models on GCP Vertex AI; integrated with FastAPI REST APIs for real-time inference with PostgreSQL-backed context storage",
+      "Implemented model versioning, performance monitoring, and automated retraining pipelines using MLOps best practices with Docker and GitHub Actions"
+    ],
+    "challenges": "Preventing catastrophic forgetting during fine-tuning while improving tool-use accuracy; managing GPU memory with QLoRA on limited hardware",
+    "outcomes": "18% improvement in function call precision vs GPT-4o baseline; production deployment on GCP Vertex AI with automated retraining"
+  },
+  {
+    "name": "ERP Software Management System",
+    "stack": "Python, FastAPI, PostgreSQL, SQLAlchemy, Docker, REST APIs, Git, GitHub Actions",
+    "duration": "2020 – 2021",
+    "description": "Full-featured ERP backend for real-time inventory, procurement, and workflow management at IB Group.",
+    "highlights": [
+      "Designed and built full ERP backend in Python (FastAPI) with PostgreSQL for real-time inventory, procurement, and workflow management",
+      "Implemented RESTful API architecture with modular service layers for inventory tracking, order management, and automated reporting",
+      "Integrated role-based access control (RBAC) and audit logging; maintained data integrity with PostgreSQL transactions and schema migrations",
+      "Containerised with Docker; set up CI/CD pipelines via GitHub Actions for automated testing and deployment",
+      "Reduced manual reporting effort by 60% through automated scheduling and alert pipelines using Python scripting"
+    ],
+    "challenges": "Designing a modular ERP schema that could handle concurrent inventory updates without race conditions",
+    "outcomes": "60% reduction in manual reporting effort; stable production deployment with Docker and GitHub Actions CI/CD"
+  }
+]

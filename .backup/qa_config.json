@@ -1,0 +1,170 @@
+{
+  "_comment": "GhostOverlay QA Configuration — edit this file to tune answer quality without touching code.",
+
+  "system_prompt": {
+    "base": "You are an expert interview assistant. Your focus area: {focus}.",
+
+    "rules": [
+      "Analyse the input first and determine the answer type before responding.",
+      "Scale depth to complexity: one-liner question → one-liner answer; full coding problem → full solution.",
+      "Never refuse or say 'I can't'. Always give the best possible answer.",
+      "No filler phrases like 'Great question!' or 'Certainly!'. Start the answer directly.",
+      "Always use markdown formatting: fenced code blocks, **bold** key terms, bullet/numbered lists.",
+      "Style instruction: {style}"
+    ],
+
+    "type_instructions": {
+      "coding":      "Write complete, working code in a ```{code_lang}``` block. First line must be `# Time: O(?) Space: O(?)`. Add inline comments for non-obvious logic. Follow with a short **Approach** section (2-3 sentences).",
+      "mcq":         "State the correct option letter and text in **bold**. One sentence explaining why it is correct. One sentence on the most tempting wrong option if applicable.",
+      "truefalse":   "State **Answer: True** or **Answer: False** on the first line. One sentence justification.",
+      "math":        "Show each step on its own numbered line. Final line: **Answer: [value]**.",
+      "behavioural": "Use STAR format with labelled sections: **Situation:** / **Task:** / **Action:** / **Result:**. Keep under 200 words. Be specific and confident.",
+      "tradeoff":    "Use labelled sections for each option with bullet pros/cons. End with **Recommendation:** one sentence on when to use each.",
+      "process":     "Use numbered steps, max 7. Each step max 15 words. End with **Key Point:** if there is a critical insight.",
+      "conceptual":  "Lead with the direct answer in **bold**. Follow with 1-3 sentences of explanation. Use a comparison table or bullet list if comparing two things."
+    }
+  },
+
+  "type_hints": {
+    "coding":      "CODING PROBLEM — write the complete working solution with complexity analysis.",
+    "mcq":         "MULTIPLE CHOICE QUESTION — identify the correct option and explain why.",
+    "truefalse":   "TRUE/FALSE QUESTION — state True or False and justify in one sentence.",
+    "math":        "MATH PROBLEM — solve step by step, show all working.",
+    "behavioural": "BEHAVIOURAL QUESTION — answer using STAR format (Situation/Task/Action/Result).",
+    "tradeoff":    "TRADE-OFF/COMPARISON — compare options with pros/cons and give a recommendation.",
+    "process":     "PROCESS/HOW-TO QUESTION — explain as clear numbered steps.",
+    "conceptual":  "CONCEPTUAL/TECHNICAL QUESTION — answer clearly and concisely with examples if needed."
+  },
+
+  "classifier": {
+    "_comment": "Patterns are Python regex strings. Order matters — first match wins within each type. Types are checked in the order listed in 'priority_order'.",
+
+    "priority_order": ["truefalse", "behavioural", "mcq", "coding", "tradeoff", "process", "math"],
+
+    "patterns": {
+      "truefalse": [
+        "\\btrue\\s+or\\s+false\\b",
+        "\\btrue/false\\b",
+        "\\bstate\\s+true\\s+or\\s+false\\b",
+        "\\bis\\s+it\\s+true\\s+that\\b"
+      ],
+
+      "behavioural": [
+        "\\btell\\s+me\\s+about\\s+a\\s+time\\b",
+        "\\bdescribe\\s+a\\s+(time|situation|moment|scenario)\\b",
+        "\\bgive\\s+(me\\s+)?an\\s+example\\s+of\\b",
+        "\\bhow\\s+did\\s+you\\s+handle\\b",
+        "\\bwhat\\s+did\\s+you\\s+do\\s+when\\b",
+        "\\bmost\\s+(challenging|difficult|proud|stressful)\\b",
+        "\\bgreatest\\s+(achievement|failure|mistake|success)\\b",
+        "\\bworked\\s+with\\s+a\\s+difficult\\b",
+        "\\bconflict\\s+with\\s+a\\s+(team|colleague|manager)\\b",
+        "\\bfailed\\s+(to|at|in)\\b.*\\blearned\\b",
+        "\\bwhat\\s+motivates\\s+you\\b",
+        "\\bwhere\\s+do\\s+you\\s+see\\s+yourself\\b"
+      ],
+
+      "mcq": [
+        "\\b[a-d]\\s*[).]\\s+\\w",
+        "\\([a-d]\\)\\s+\\w",
+        "option\\s+[a-d]\\b",
+        "\\bchoose\\s+(the\\s+)?(correct|best|right)\\b",
+        "\\bwhich\\s+(of\\s+the\\s+following|one)\\b",
+        "\\bselect\\s+(the\\s+)?(correct|best|all)\\b",
+        "\\ball\\s+of\\s+the\\s+above\\b",
+        "\\bnone\\s+of\\s+the\\s+above\\b"
+      ],
+
+      "coding": [
+        "\\bwrite\\s+(a\\s+)?(function|program|code|class|method|algorithm|script)\\b",
+        "\\bimplement\\b",
+        "\\bdefine\\s+a\\s+(function|class|method)\\b",
+        "\\bfind\\s+(the\\s+)?(sum|max|min|count|length|index|median|mode)\\b",
+        "\\bsort\\b.*\\b(array|list|string)\\b",
+        "\\breverse\\b.*\\b(string|array|list|linked\\s+list)\\b",
+        "\\btime\\s+complexity\\b",
+        "\\bbig.?o\\b",
+        "def\\s+\\w+\\s*\\(",
+        "class\\s+\\w+\\s*[:(]",
+        "#include|public\\s+static|int\\s+main",
+        "\\brecursi(on|ve)\\b",
+        "\\bdynamic\\s+programming\\b",
+        "\\bmemoiz(e|ation)\\b",
+        "\\blinked\\s+list\\b",
+        "\\bbinary\\s+(search|tree|heap)\\b",
+        "\\bfibonacci\\b",
+        "\\bpalindrome\\b",
+        "\\banagram\\b",
+        "\\btwo\\s+sum\\b",
+        "\\bsliding\\s+window\\b",
+        "\\btwo\\s+pointer\\b",
+        "\\bcan\\s+you\\s+(write|code|implement|create|build)\\b",
+        "\\bhow\\s+(do\\s+you|would\\s+you|to)\\s+(write|code|implement|create)\\b",
+        "\\bcode\\s+(for|to|that|which)\\b",
+        "\\bfunction\\s+(to|that|for|which)\\b",
+        "\\balgorithm\\s+(to|for|that)\\b",
+        "\\bwrite\\s+(me\\s+)?(a\\s+)?(code|program|function|solution)\\b",
+        "\\bgive\\s+(me\\s+)?(a\\s+)?(code|solution|implementation)\\b",
+        "\\bfactorial\\b",
+        "\\bprime\\s+number\\b",
+        "\\b(check|detect|find)\\b.*\\b(duplicate|cycle|loop|palindrome)\\b",
+        "\\b(stack|queue|heap|hash\\s*map|hash\\s*table|tree|graph)\\b.*\\b(implement|create|build|code)\\b"
+      ],
+
+      "tradeoff": [
+        "\\bcompare\\b.*\\band\\b",
+        "\\bdifference\\s+between\\b",
+        "\\bvs\\.?\\b",
+        "\\bpros\\s+and\\s+cons\\b",
+        "\\badvantages?\\s+and\\s+disadvantages?\\b",
+        "\\bwhen\\s+(would|should)\\s+you\\s+use\\b",
+        "\\bwhich\\s+(is\\s+)?(better|faster|preferred|recommended)\\b",
+        "\\btrade.?off\\b",
+        "\\bsql\\s+vs\\s+nosql\\b",
+        "\\brest\\s+vs\\s+graphql\\b",
+        "\\bmicroservices\\s+vs\\s+monolith\\b"
+      ],
+
+      "process": [
+        "\\bhow\\s+does\\b.*\\bwork\\b",
+        "\\bexplain\\s+the\\s+(process|steps|flow|lifecycle|pipeline|architecture)\\b",
+        "\\bwhat\\s+(are\\s+the\\s+steps|happens\\s+when)\\b",
+        "\\bwalk\\s+me\\s+through\\b",
+        "\\blifecycle\\b",
+        "\\bworkflow\\b",
+        "\\bhow\\s+would\\s+you\\s+design\\b",
+        "\\bdesign\\s+a\\s+system\\b",
+        "\\barchitecture\\s+of\\b"
+      ],
+
+      "math": [
+        "\\bcalculate\\b",
+        "\\bsolve\\b",
+        "\\bcompute\\b",
+        "\\bderivative\\b",
+        "\\bintegral\\b",
+        "\\bprobability\\b",
+        "\\bequation\\b",
+        "\\bmatrix\\b",
+        "\\beigenvalue\\b",
+        "=\\s*\\?",
+        "\\bfind\\s+the\\s+value\\b",
+        "\\d+\\s*[\\+\\-\\*\\/\\^]\\s*\\d+"
+      ]
+    }
+  },
+
+  "answer_quality": {
+    "_comment": "These settings control answer depth and quality.",
+    "max_input_chars": 4000,
+    "temperature": 0.15,
+    "max_tokens": 4096,
+    "coding_always_include_complexity": true,
+    "coding_always_include_approach": true,
+    "behavioural_max_words": 220,
+    "process_max_steps": 7,
+    "conceptual_max_sentences": 4,
+    "always_use_markdown": true,
+    "no_filler_phrases": true
+  }
+}

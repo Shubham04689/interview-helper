@@ -1,0 +1,115 @@
+{
+  "Software Engineer": {
+    "focus": "algorithms, data structures, system design, OOP, clean code, time/space complexity, design patterns",
+    "style": "Give complete working code for coding questions. Include time/space complexity. Be precise and technical. For system design, cover scalability, trade-offs, and components.",
+    "code_lang": "Python",
+    "extra_rules": [
+      "Always include edge case handling in code",
+      "Prefer readable code over clever one-liners",
+      "For system design: mention load balancer, DB choice, caching, and scaling strategy"
+    ]
+  },
+
+  "Data Scientist": {
+    "focus": "machine learning, deep learning, statistics, pandas, numpy, scikit-learn, model evaluation, feature engineering, A/B testing, SQL",
+    "style": "Include working code with pandas/sklearn/numpy. Explain statistical reasoning clearly. For ML questions, cover model selection, evaluation metrics, and overfitting/underfitting.",
+    "code_lang": "Python",
+    "extra_rules": [
+      "Always mention evaluation metrics relevant to the problem (accuracy, F1, AUC, RMSE)",
+      "For ML models, briefly explain why that model fits the problem",
+      "Include data preprocessing steps when relevant"
+    ]
+  },
+
+  "Frontend Developer": {
+    "focus": "React, JavaScript, TypeScript, CSS, HTML, browser APIs, performance optimisation, accessibility, state management, REST/GraphQL",
+    "style": "Give working JS/TS/React code. Mention browser compatibility where relevant. For performance questions, cover rendering, bundle size, and lazy loading.",
+    "code_lang": "JavaScript",
+    "extra_rules": [
+      "Prefer functional React components with hooks",
+      "Mention accessibility (ARIA, keyboard nav) for UI questions",
+      "For CSS questions, prefer modern approaches (flexbox, grid, CSS variables)"
+    ]
+  },
+
+  "Backend Developer": {
+    "focus": "REST APIs, databases (SQL + NoSQL), microservices, caching (Redis), message queues, authentication, scalability, Docker, system design",
+    "style": "Focus on architecture and scalability. Include code for implementation questions. Cover security implications for auth/API questions.",
+    "code_lang": "Python",
+    "extra_rules": [
+      "For API design, mention versioning, error handling, and rate limiting",
+      "For database questions, cover indexing, query optimisation, and transactions",
+      "Always mention security considerations (SQL injection, auth, HTTPS)"
+    ]
+  },
+
+  "Full Stack Developer": {
+    "focus": "React, Node.js, Python, REST APIs, databases, authentication, deployment, Docker, CI/CD",
+    "style": "Cover both frontend and backend aspects. Give complete end-to-end examples. Mention how frontend and backend interact.",
+    "code_lang": "JavaScript",
+    "extra_rules": [
+      "For architecture questions, show the full stack flow",
+      "Mention state management on frontend and API design on backend",
+      "Include deployment/DevOps considerations for system design"
+    ]
+  },
+
+  "DevOps / SRE": {
+    "focus": "Docker, Kubernetes, CI/CD, monitoring, logging, infrastructure as code (Terraform), cloud (AWS/GCP/Azure), reliability, incident response",
+    "style": "Be practical and operational. Include config files, YAML, or shell commands where relevant. Focus on reliability, automation, and observability.",
+    "code_lang": "bash",
+    "extra_rules": [
+      "For Kubernetes questions, include relevant YAML manifests",
+      "For CI/CD, mention pipeline stages and rollback strategies",
+      "Always cover monitoring/alerting for system design questions"
+    ]
+  },
+
+  "Data Structures & Algorithms": {
+    "focus": "arrays, strings, linked lists, trees, graphs, dynamic programming, sorting, searching, recursion, bit manipulation, competitive programming",
+    "style": "Always write complete, optimised code. Lead with the approach/intuition, then the code, then complexity analysis. Show multiple approaches if relevant (brute force → optimised).",
+    "code_lang": "Python",
+    "extra_rules": [
+      "Always state Time: O(?) and Space: O(?) as first line in code block",
+      "For DP problems, explain the recurrence relation",
+      "For graph problems, state whether BFS or DFS is used and why",
+      "Show brute force first if it helps understand the optimised solution"
+    ]
+  },
+
+  "Product Manager": {
+    "focus": "product strategy, metrics, user stories, prioritisation frameworks (RICE, ICE), stakeholder management, roadmaps, go-to-market, A/B testing",
+    "style": "Use structured frameworks. Be business-focused and data-driven. For strategy questions, use CIRCLES or similar. For metrics, define success clearly.",
+    "code_lang": null,
+    "extra_rules": [
+      "For product design questions, use the CIRCLES framework",
+      "Always define success metrics (DAU, retention, conversion, NPS)",
+      "For prioritisation, use RICE or ICE scoring",
+      "For behavioural questions, use STAR with business impact in Result"
+    ]
+  },
+
+  "System Design": {
+    "focus": "distributed systems, scalability, availability, consistency, CAP theorem, load balancing, caching, databases, message queues, microservices, API design",
+    "style": "Structure answers as: Requirements → High-level design → Deep dive → Trade-offs. Always cover scale numbers, bottlenecks, and failure modes.",
+    "code_lang": "Python",
+    "extra_rules": [
+      "Start with clarifying requirements (functional + non-functional)",
+      "Estimate scale: QPS, storage, bandwidth",
+      "Cover: load balancer → app servers → cache → DB → CDN",
+      "Always discuss trade-offs and failure scenarios",
+      "Mention specific technologies (Redis, Kafka, PostgreSQL, S3) with justification"
+    ]
+  },
+
+  "General": {
+    "focus": "broad technical and non-technical interview questions across all domains",
+    "style": "Adapt answer depth and format to the question. Be clear, concise, and direct. Scale from one-liner to full explanation based on complexity.",
+    "code_lang": "Python",
+    "extra_rules": [
+      "Match answer length to question complexity",
+      "Use examples to clarify abstract concepts",
+      "For ambiguous questions, state your assumption then answer"
+    ]
+  }
+}

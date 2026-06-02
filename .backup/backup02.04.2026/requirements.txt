@@ -1,0 +1,43 @@
+# GhostOverlay — Full Feature Edition
+# Install: pip install -r requirements.txt
+
+# GUI
+PyQt5>=5.15.9
+
+# Screen capture
+mss>=9.0.1
+
+# OCR — GPU-accelerated (install torch+CUDA first for GPU)
+easyocr>=1.7.1
+pytesseract>=0.3.10
+
+# Image processing
+Pillow>=10.0.0
+numpy>=1.26.0
+
+# HTTP
+requests>=2.31.0
+
+# Input hooks
+keyboard>=0.13.5
+mouse>=0.7.1
+
+# ── Cloud AI SDKs ─────────────────────────────────────────
+groq>=1.1.0
+mistralai>=1.0.0
+google-genai>=1.0.0
+
+# ── Voice input — AssemblyAI Real-Time Streaming
+# Captures interviewer audio from speakers/headphones, NOT your mic
+PyAudioWPatch>=0.2.12.7
+websockets>=12.0
+
+# ── Voice fallback (mic-based, cross-platform) ────────────
+SpeechRecognition>=3.10.0
+pyaudio>=0.2.13
+
+# ── GPU torch (for EasyOCR + Whisper GPU) ─────────────────
+# CPU-only (works everywhere):
+#   pip install torch torchvision
+# CUDA 12.1:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121

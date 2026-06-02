@@ -1,0 +1,3427 @@
+# -*- coding: utf-8 -*-
+"""
+GhostOverlay - Invisible AI Interview Assistant
+GPU-Accelerated Ultimate Speed Edition:
+  - Smart question classifier: MCQ / Coding / Conceptual / Math / True-False
+  - Per-type system prompts for precise, relevant answers
+  - Priority model selector: stays on best model, advances only on rate-limit
+  - GPU OCR via EasyOCR (CUDA) with auto-fallback to Tesseract
+  - Numpy-accelerated image preprocessing
+  - Automatic provider fallback chain: Groq -> Mistral -> Ollama
+  - Per-model cooldown tracker
+  - Parallel OCR pipeline with ThreadPoolExecutor
+  - Zero-interaction auto screen-change detection
+  - Enhanced stealth (WDA_EXCLUDEFROMCAPTURE + click-through)
+"""
+
+import sys
+import ctypes
+import ctypes.wintypes
+import json
+import platform
+import time
+import configparser
+import difflib
+import datetime
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+import requests
+import pytesseract
+from PIL import Image, ImageEnhance
+
+from PyQt5.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout,
+    QTextEdit, QLabel, QPushButton, QHBoxLayout, QSlider, QComboBox
+)
+from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer
+from PyQt5.QtGui import QFont, QTextOption
+
+import keyboard
+import mouse
+import mss
+
+# ── Optional SDKs ────────────────────────────────────────
+try:
+    from groq import Groq as GroqClient
+    GROQ_SDK = True
+except ImportError:
+    GROQ_SDK = False
+
+try:
+    from mistralai import Mistral as MistralClient
+    MISTRAL_SDK = True
+except ImportError:
+    MISTRAL_SDK = False
+
+# ── GPU / EasyOCR detection ──────────────────────────────
+GPU_AVAILABLE = False
+EASYOCR_AVAILABLE = False
+_easy_reader = None  # lazy-init singleton
+
+def _init_gpu():
+    """Detect CUDA GPU and initialise EasyOCR reader once."""
+    global GPU_AVAILABLE, EASYOCR_AVAILABLE, _easy_reader
+    try:
+        import torch
+        GPU_AVAILABLE = torch.cuda.is_available()
+        if GPU_AVAILABLE:
+            name = torch.cuda.get_device_name(0)
+            print(f"[GPU] CUDA detected: {name}")
+        else:
+            print("[GPU] No CUDA GPU — using CPU path")
+    except ImportError:
+        print("[GPU] torch not installed — GPU disabled")
+    except OSError as e:
+        # DLL load failure — wrong CUDA version or corrupt torch install
+        print(f"[GPU] torch DLL error ({e}) — GPU disabled, using CPU")
+        GPU_AVAILABLE = False
+    except Exception as e:
+        print(f"[GPU] torch init failed ({e}) — GPU disabled")
+        GPU_AVAILABLE = False
+
+    try:
+        import easyocr, warnings as _w, ctypes as _ct, io as _io
+
+        def _silence_console(fn):
+            """
+            Redirect the Win32 console stdout handle to NUL around fn().
+            This catches DLL-level writes that bypass Python's sys.stdout/stderr.
+            """
+            kernel32   = _ct.windll.kernel32
+            INVALID    = _ct.c_void_p(-1).value
+            STD_OUT    = -11
+            STD_ERR    = -12
+            old_out    = kernel32.GetStdHandle(STD_OUT)
+            old_err    = kernel32.GetStdHandle(STD_ERR)
+            nul        = kernel32.CreateFileW(
+                "NUL", 0x40000000, 0, None, 3, 0x80, None
+            )
+            if nul != INVALID:
+                kernel32.SetStdHandle(STD_OUT, nul)
+                kernel32.SetStdHandle(STD_ERR, nul)
+            try:
+                return fn()
+            finally:
+                if nul != INVALID:
+                    kernel32.SetStdHandle(STD_OUT, old_out)
+                    kernel32.SetStdHandle(STD_ERR, old_err)
+                    kernel32.CloseHandle(nul)
+
+        with _w.catch_warnings():
+            _w.simplefilter("ignore")
+            _easy_reader = _silence_console(
+                lambda: easyocr.Reader(["en"], gpu=GPU_AVAILABLE, verbose=False, quantize=True)
+            )
+        EASYOCR_AVAILABLE = True
+        mode = "GPU ⚡" if GPU_AVAILABLE else "CPU"
+        print(f"[OCR] EasyOCR ready ({mode})")
+        # Warm-up: run a blank image through the model to eliminate cold-start penalty
+        try:
+            _easy_reader.readtext(np.zeros((8, 8, 3), dtype=np.uint8), detail=0)
+            print("[OCR] EasyOCR warm-up complete")
+        except Exception:
+            pass
+    except ImportError:
+        print("[OCR] EasyOCR not installed — falling back to Tesseract")
+    except Exception as exc:
+        print(f"[OCR] EasyOCR init failed ({exc}) — falling back to Tesseract")
+
+
+
+# ── Windows API ──────────────────────────────────────────
+WDA_EXCLUDEFROMCAPTURE = 0x00000011
+WS_EX_LAYERED          = 0x00080000
+WS_EX_TRANSPARENT      = 0x00000020
+GWL_EXSTYLE            = -20
+WM_MOUSEWHEEL          = 0x020A
+user32                 = ctypes.windll.user32
+
+_ocr_pool = ThreadPoolExecutor(max_workers=4)  # more workers for parallel OCR
+
+# ─────────────────────────────────────────────────────────
+#  Config loader
+# ─────────────────────────────────────────────────────────
+cfg = configparser.ConfigParser()
+cfg.read("config.ini")
+
+def _s(sec, key, fb=""):    return cfg.get(sec, key, fallback=fb)
+def _b(sec, key, fb=False): return cfg.getboolean(sec, key, fallback=fb)
+def _f(sec, key, fb=0.0):   return cfg.getfloat(sec, key, fallback=fb)
+def _i(sec, key, fb=0):     return cfg.getint(sec, key, fallback=fb)
+def _keys(sec, key, fb=""):
+    """Parse comma-separated API keys, return list of non-empty stripped keys."""
+    raw = cfg.get(sec, key, fallback=fb)
+    return [k.strip() for k in raw.split(",") if k.strip()]
+
+STEALTH_TITLE   = _s("System", "stealth_title", "Host Process")
+TEST_MODE       = _b("System", "test_mode", False)
+ACTIVE_PROVIDER = _s("Provider", "active", "groq")
+
+# ── Groq ──────────────────────────────────────────────────
+GROQ_API_KEYS   = _keys("Groq", "api_key", "your_groq_api_key_here")
+GROQ_API_KEY    = GROQ_API_KEYS[0] if GROQ_API_KEYS else ""   # backward compat
+GROQ_MODELS_RAW = _s("Groq", "models",
+    "llama-3.1-8b-instant,llama-3.3-70b-versatile,llama3-70b-8192,llama3-8b-8192")
+GROQ_MODELS     = [m.strip() for m in GROQ_MODELS_RAW.split(",") if m.strip()]
+GROQ_API_URL    = "https://api.groq.com/openai/v1/chat/completions"
+
+# ── Gemini ────────────────────────────────────────────────
+GEMINI_API_KEYS   = _keys("Gemini", "api_key", "your_gemini_api_key_here")
+GEMINI_MODELS_RAW = _s("Gemini", "models",
+    "gemini-2.5-flash,gemini-2.5-pro,gemini-2.0-flash")
+GEMINI_MODELS     = [m.strip() for m in GEMINI_MODELS_RAW.split(",") if m.strip()]
+
+# ── Mistral ───────────────────────────────────────────────
+MISTRAL_API_KEYS   = _keys("Mistral", "api_key", "your_mistral_api_key_here")
+MISTRAL_API_KEY    = MISTRAL_API_KEYS[0] if MISTRAL_API_KEYS else ""
+MISTRAL_MODELS_RAW = _s("Mistral", "models",
+    "mistral-small-latest,codestral-latest,mistral-large-latest")
+MISTRAL_MODELS  = [m.strip() for m in MISTRAL_MODELS_RAW.split(",") if m.strip()]
+MISTRAL_API_URL = "https://api.mistral.ai/v1/chat/completions"
+
+# ── AssemblyAI ────────────────────────────────────────────
+ASSEMBLYAI_API_KEY = _s("AssemblyAI", "api_key", "your_assemblyai_api_key_here")
+VOICE_DEVICE_INDEX = _i("AssemblyAI", "device_index", -1)
+VOICE_LANGUAGE     = _s("AssemblyAI", "language", "en")
+
+# ── Ollama / LM Studio ────────────────────────────────────
+OLLAMA_URL      = _s("Ollama", "url", "http://localhost:11434/api/generate")
+OLLAMA_MODEL    = _s("Ollama", "text_model", "gemma3:4b")
+LMSTUDIO_URL    = _s("LMStudio", "url", "http://localhost:1234/v1/chat/completions")
+LMSTUDIO_MODEL  = _s("LMStudio", "model", "local-model")
+
+# ── OpenRouter (27+ free models, OpenAI-compatible) ───────
+OPENROUTER_API_KEYS   = _keys("OpenRouter", "api_key", "your_openrouter_api_key_here")
+OPENROUTER_MODELS_RAW = _s("OpenRouter", "models",
+    "deepseek/deepseek-chat-v3-0324:free,meta-llama/llama-3.3-70b-instruct:free,"
+    "qwen/qwen3-32b:free,google/gemma-3-27b-it:free")
+OPENROUTER_MODELS = [m.strip() for m in OPENROUTER_MODELS_RAW.split(",") if m.strip()]
+OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
+
+# ── Cerebras (ultra-fast, OpenAI-compatible, free tier) ───
+CEREBRAS_API_KEYS   = _keys("Cerebras", "api_key", "your_cerebras_api_key_here")
+CEREBRAS_MODELS_RAW = _s("Cerebras", "models",
+    "llama-3.3-70b,llama-3.1-8b")
+CEREBRAS_MODELS = [m.strip() for m in CEREBRAS_MODELS_RAW.split(",") if m.strip()]
+CEREBRAS_API_URL = "https://api.cerebras.ai/v1/chat/completions"
+
+# ── NVIDIA NIM (1000 free credits, OpenAI-compatible, 100+ models) ──
+NVIDIA_API_KEYS   = _keys("Nvidia", "api_key", "your_nvidia_api_key_here")
+NVIDIA_MODELS_RAW = _s("Nvidia", "models",
+    "meta/llama-3.3-70b-instruct,nvidia/llama-3.1-nemotron-ultra-253b-v1,"
+    "meta/llama-3.1-8b-instruct")
+NVIDIA_MODELS = [m.strip() for m in NVIDIA_MODELS_RAW.split(",") if m.strip()]
+NVIDIA_API_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
+
+# ── Tesseract ─────────────────────────────────────────────
+TESSERACT_PATH  = _s("Tesseract", "path", r"C:\Program Files\Tesseract-OCR\tesseract.exe")
+pytesseract.pytesseract.tesseract_cmd = TESSERACT_PATH
+
+# ── OCR ───────────────────────────────────────────────────
+OCR_SCALE       = _f("OCR", "scale_factor", 0.6)
+OCR_MAX_WIDTH   = _i("OCR", "max_width_px", 1600)
+OCR_PSM         = _i("OCR", "tesseract_psm", 6)
+
+# ── Auto-detect ───────────────────────────────────────────
+AUTO_ENABLED    = _b("AutoDetect", "enabled", True)
+AUTO_POLL       = _i("AutoDetect", "poll_interval", 3)
+AUTO_MIN_CHARS  = _i("AutoDetect", "min_change_chars", 40)
+AUTO_SIM        = _f("AutoDetect", "similarity_threshold", 0.85)
+AUTO_DEBOUNCE   = _f("AutoDetect", "debounce_seconds", 1.5)
+
+# ── Fallback chain ────────────────────────────────────────
+FALLBACK_CHAIN_RAW = _s("Provider", "fallback_chain",
+    "groq,openrouter,cerebras,nvidia,gemini,mistral,ollama")
+FALLBACK_CHAIN  = [p.strip() for p in FALLBACK_CHAIN_RAW.split(",") if p.strip()]
+RATE_COOLDOWN   = _i("Provider", "rate_limit_cooldown_secs", 60)
+
+# ── Overlay ───────────────────────────────────────────────
+OVERLAY_WIDTH   = _i("Overlay", "width", 520)
+OVERLAY_H_PCT   = _f("Overlay", "height_percent", 0.60)
+OVERLAY_X_OFF   = _i("Overlay", "x_offset", 10)
+OVERLAY_Y_PCT   = _f("Overlay", "y_offset_percent", 0.05)
+DEFAULT_OPACITY = _i("Overlay", "default_opacity", 85)
+
+# ── Hotkeys ───────────────────────────────────────────────
+SNAP_KEY = _s("Hotkeys", "snap_key", "alt")
+PTT_KEY  = _s("Hotkeys", "ptt_key",  "f9")
+
+
+# ─────────────────────────────────────────────────────────
+#  KeyPool — cycles through multiple API keys per provider
+#  Marks exhausted keys on 429, auto-recovers after cooldown
+# ─────────────────────────────────────────────────────────
+class KeyPool:
+    """Thread-safe pool of API keys. Rotates on rate-limit, recovers after cooldown."""
+    def __init__(self, keys: list, provider: str):
+        self._keys     = [k for k in keys if k and "your_" not in k]
+        self._provider = provider
+        self._lock     = threading.Lock()
+        self._limited  : dict = {}   # key -> time.monotonic() until available
+        self._leased   : dict = {}   # key -> lease_expiry (TOCTOU fix)
+
+    def available(self) -> str | None:
+        """Return first non-limited, non-leased key, or None if all exhausted."""
+        with self._lock:
+            now = time.monotonic()
+            for k in self._keys:
+                if now >= self._limited.get(k, 0) and now >= self._leased.get(k, 0):
+                    return k
+        return None
+
+    def acquire(self, lease_secs: int = 30) -> tuple[str, str] | tuple[None, None]:
+        """Atomically reserve a key for up to lease_secs. Returns (key, token) or (None, None)."""
+        with self._lock:
+            now = time.monotonic()
+            for k in self._keys:
+                if now >= self._limited.get(k, 0) and now >= self._leased.get(k, 0):
+                    token = f"{k}:{now}"
+                    self._leased[k] = now + lease_secs
+                    return k, token
+        return None, None
+
+    def release(self, key: str):
+        """Release a lease after successful use."""
+        with self._lock:
+            self._leased.pop(key, None)
+
+    def mark_limited(self, key: str, secs: int = None):
+        secs = secs or RATE_COOLDOWN
+        with self._lock:
+            self._limited[key] = time.monotonic() + secs
+            self._leased.pop(key, None)
+        print(f"[KEY] {self._provider} key …{key[-6:]} rate-limited {secs}s")
+
+    def has_keys(self) -> bool:
+        return bool(self._keys)
+
+    def all_keys(self) -> list:
+        return list(self._keys)
+
+
+# Initialise key pools (after RATE_COOLDOWN is defined)
+GROQ_KEYS       = KeyPool(GROQ_API_KEYS,       "groq")
+GEMINI_KEYS     = KeyPool(GEMINI_API_KEYS,     "gemini")
+MISTRAL_KEYS    = KeyPool(MISTRAL_API_KEYS,    "mistral")
+OPENROUTER_KEYS = KeyPool(OPENROUTER_API_KEYS, "openrouter")
+CEREBRAS_KEYS   = KeyPool(CEREBRAS_API_KEYS,   "cerebras")
+NVIDIA_KEYS     = KeyPool(NVIDIA_API_KEYS,     "nvidia")
+
+
+
+# ─────────────────────────────────────────────────────────
+#  Question type classifier + per-type system prompts
+# ─────────────────────────────────────────────────────────
+import re as _re
+import os as _os
+import json as _json
+
+# Question types
+QT_MCQ          = "mcq"
+QT_CODING       = "coding"
+QT_MATH         = "math"
+QT_TRUEFALSE    = "truefalse"
+QT_BEHAVIOURAL  = "behavioural"
+QT_TRADEOFF     = "tradeoff"
+QT_PROCESS      = "process"
+QT_CONCEPTUAL   = "conceptual"
+QT_HR           = "hr"
+
+QT_ICONS = {
+    QT_MCQ:         "🔤 MCQ",
+    QT_CODING:      "💻 Coding",
+    QT_MATH:        "🔢 Math",
+    QT_TRUEFALSE:   "✅ True/False",
+    QT_BEHAVIOURAL: "🌟 Behavioural",
+    QT_TRADEOFF:    "⚖ Trade-off",
+    QT_PROCESS:     "📋 Process",
+    QT_CONCEPTUAL:  "💡 Conceptual",
+    QT_HR:          "🤝 HR",
+}
+
+# ── Context briefing (resume + JD + company) ─────────────
+_CONTEXT_FILE = "session_context.json"
+
+def load_session_context() -> dict:
+    try:
+        if _os.path.exists(_CONTEXT_FILE):
+            with open(_CONTEXT_FILE, encoding="utf-8") as f:
+                return _json.load(f)
+    except Exception:
+        pass
+    return {}
+
+def save_session_context(ctx: dict):
+    try:
+        with open(_CONTEXT_FILE, "w", encoding="utf-8") as f:
+            _json.dump(ctx, f, indent=2)
+    except Exception as exc:
+        print(f"[CTX] Save failed: {exc}")
+
+def build_context_block(ctx: dict) -> str:
+    """Build a context prefix injected into every AI prompt."""
+    parts = []
+    if ctx.get("name"):        parts.append(f"Candidate: {ctx['name']}")
+    if ctx.get("company"):     parts.append(f"Company: {ctx['company']}")
+    if ctx.get("role"):        parts.append(f"Role: {ctx['role']}")
+    if ctx.get("resume"):      parts.append(f"Resume summary:\n{ctx['resume'][:800]}")
+    if ctx.get("jd"):          parts.append(f"Job description:\n{ctx['jd'][:600]}")
+    if ctx.get("notes"):       parts.append(f"Custom notes: {ctx['notes'][:300]}")
+    if not parts:
+        return ""
+    return "CANDIDATE CONTEXT (use this to personalise answers):\n" + "\n".join(parts) + "\n\n"
+
+# ── Behavioural story bank ────────────────────────────────
+_STORIES_FILE = "stories.json"
+
+def load_stories() -> list:
+    try:
+        if _os.path.exists(_STORIES_FILE):
+            with open(_STORIES_FILE, encoding="utf-8") as f:
+                return _json.load(f)
+    except Exception:
+        pass
+    return []
+
+def find_relevant_story(question: str, stories: list) -> str:
+    """Return the most relevant STAR story for a behavioural question."""
+    if not stories:
+        return ""
+    q = question.lower()
+    # Score each story by tag overlap
+    best, best_score = None, 0
+    for s in stories:
+        tags = " ".join(s.get("tags", [])).lower()
+        score = sum(1 for w in q.split() if len(w) > 4 and w in tags)
+        if score > best_score:
+            best_score, best = score, s
+    if best:
+        return (f"Use this real STAR story as the basis for your answer:\n"
+                f"Situation: {best.get('situation','')}\n"
+                f"Task: {best.get('task','')}\n"
+                f"Action: {best.get('action','')}\n"
+                f"Result: {best.get('result','')}\n")
+    return ""
+
+# ─────────────────────────────────────────────────────────
+#  Profiles — switchable answer personas
+# ─────────────────────────────────────────────────────────
+_PROFILES_FILE = "profiles.json"
+
+DEFAULT_PROFILES = {
+    "Gen AI Associate": {
+        "focus": "generative AI, LLMs, prompt engineering, RAG, LangChain, vector databases, fine-tuning, AI agents",
+        "style": "Give practical, production-ready answers. Include Python code using LangChain, OpenAI, or HuggingFace where relevant.",
+        "code_lang": "Python",
+    },
+    "ML Engineer": {
+        "focus": "machine learning, deep learning, model training, PyTorch, scikit-learn, MLOps, model deployment",
+        "style": "Include working Python code. Cover model selection, evaluation metrics, and production considerations.",
+        "code_lang": "Python",
+    },
+    "Data Scientist": {
+        "focus": "data analysis, statistics, pandas, numpy, hypothesis testing, A/B testing, SQL, EDA",
+        "style": "Include code with pandas/numpy/sklearn. Explain statistical reasoning clearly.",
+        "code_lang": "Python",
+    },
+    "NLP Engineer": {
+        "focus": "NLP, transformers, BERT, GPT, tokenization, text classification, embeddings, semantic search",
+        "style": "Give working code using HuggingFace transformers or spaCy. Explain model architecture choices.",
+        "code_lang": "Python",
+    },
+    "AI Research": {
+        "focus": "deep learning theory, neural architectures, optimization, attention mechanisms, diffusion models",
+        "style": "Answer from first principles. Include math where it clarifies. Give intuitive explanations.",
+        "code_lang": "Python",
+    },
+    "General AI": {
+        "focus": "AI, machine learning, data science, Python, technical and behavioural interview questions",
+        "style": "Be clear and direct. Scale depth to the question.",
+        "code_lang": "Python",
+    },
+}
+
+def load_profiles() -> dict:
+    try:
+        if _os.path.exists(_PROFILES_FILE):
+            with open(_PROFILES_FILE, encoding="utf-8") as f:
+                data = _json.load(f)
+                # Merge with defaults so new profiles always exist
+                merged = dict(DEFAULT_PROFILES)
+                merged.update(data)
+                return merged
+    except Exception:
+        pass
+    return dict(DEFAULT_PROFILES)
+
+def save_profiles(profiles: dict):
+    try:
+        with open(_PROFILES_FILE, "w", encoding="utf-8") as f:
+            _json.dump(profiles, f, indent=2)
+    except Exception as exc:
+        print(f"[PROFILE] Save failed: {exc}")
+
+
+# ─────────────────────────────────────────────────────────
+#  OCR Region — user-defined capture rectangle
+# ─────────────────────────────────────────────────────────
+_OCR_REGION_FILE = "ocr_region.json"
+_ocr_region: dict | None = None   # None = full screen
+
+def load_ocr_region() -> dict | None:
+    try:
+        if _os.path.exists(_OCR_REGION_FILE):
+            with open(_OCR_REGION_FILE, encoding="utf-8") as f:
+                r = _json.load(f)
+                if all(k in r for k in ("left","top","width","height")):
+                    return r
+    except Exception:
+        pass
+    return None
+
+def save_ocr_region(region: dict | None):
+    global _ocr_region
+    _ocr_region = region
+    try:
+        if region:
+            with open(_OCR_REGION_FILE, "w", encoding="utf-8") as f:
+                _json.dump(region, f)
+        elif _os.path.exists(_OCR_REGION_FILE):
+            _os.remove(_OCR_REGION_FILE)
+    except Exception as exc:
+        print(f"[OCR] Region save failed: {exc}")
+
+_ocr_region = load_ocr_region()
+
+# ─────────────────────────────────────────────────────────
+#  QA Config — load from qa_config.json (editable without code changes)
+# ─────────────────────────────────────────────────────────
+_QA_CONFIG_FILE = "qa_config.json"
+
+def _load_qa_config() -> dict:
+    try:
+        if _os.path.exists(_QA_CONFIG_FILE):
+            with open(_QA_CONFIG_FILE, encoding="utf-8") as f:
+                return _json.load(f)
+    except Exception as exc:
+        print(f"[QA] Failed to load qa_config.json: {exc} — using built-in defaults")
+    return {}
+
+_QA = _load_qa_config()
+
+def _qa(path: str, default=None):
+    """Dot-path accessor for nested qa_config keys, e.g. 'answer_quality.temperature'"""
+    obj = _QA
+    for key in path.split("."):
+        if not isinstance(obj, dict):
+            return default
+        obj = obj.get(key, default)
+        if obj is None:
+            return default
+    return obj
+
+def _make_system_prompt(profile: dict, q_type: str = "conceptual") -> str:
+    """Build system prompt from qa_config.json + active profile."""
+    lang  = profile.get("code_lang", "Python") or "Python"
+    focus = profile.get("focus", "broad technical interview questions")
+    style = profile.get("style", "Be clear and concise.")
+    extra = profile.get("extra_rules", [])
+
+    base  = _qa("system_prompt.base",
+                "You are an expert interview assistant. Your focus area: {focus}.")
+    base  = base.format(focus=focus)
+
+    rules = _qa("system_prompt.rules", [])
+    rules_text = "\n".join(
+        f"{i+1}. {r.format(style=style, code_lang=lang)}"
+        for i, r in enumerate(rules)
+    )
+
+    type_instrs = _qa("system_prompt.type_instructions", {})
+    type_instr  = type_instrs.get(q_type, "Answer clearly and concisely.")
+    type_instr  = type_instr.format(code_lang=lang.lower())
+
+    extra_text = ""
+    if extra:
+        extra_text = "\nProfile-specific rules:\n" + "\n".join(f"- {r}" for r in extra)
+
+    return f"{base}\n\n{rules_text}\n\nFor this question type: {type_instr}{extra_text}"
+
+
+
+def _build_prompt(q_type: str, screen_text: str,
+                  ctx: dict | None = None, stories: list | None = None,
+                  profile: dict | None = None,
+                  source: str = "manual") -> str:
+    text    = screen_text[:4000]
+    ctx_blk = build_context_block(ctx or {})
+
+    story_blk = ""
+    if q_type == QT_BEHAVIOURAL:
+        story_blk = find_relevant_story(text, stories or [])
+
+    type_hints = {
+        QT_MCQ:         "MULTIPLE CHOICE QUESTION — analyse ALL options carefully, identify the correct answer, explain why it is right and why the most tempting wrong option fails.",
+        QT_CODING:      "CODING PROBLEM — write the COMPLETE working solution. No pseudocode. No placeholders. Full runnable code.",
+        QT_MATH:        "MATH/STATISTICS PROBLEM — solve step by step, show all working, give the final answer in bold.",
+        QT_TRUEFALSE:   "TRUE/FALSE QUESTION — state True or False in bold, justify with the underlying rule and a concrete example.",
+        QT_BEHAVIOURAL: "BEHAVIOURAL QUESTION — answer in STAR format as natural spoken bullet sentences.",
+        QT_TRADEOFF:    "TRADE-OFF/COMPARISON — compare each option with pros/cons in bullets, give an opinionated recommendation.",
+        QT_PROCESS:     "PROCESS/HOW-TO/DESIGN QUESTION — numbered steps with specific tool names, ending with the key insight.",
+        QT_CONCEPTUAL:  "CONCEPTUAL/TECHNICAL QUESTION — direct bold answer, first-principles explanation in bullet sentences.",
+        QT_HR:          "HR/LOGISTICS QUESTION — professional, specific, confident answer in 2-3 bullet sentences.",
+    }
+    hint = type_hints.get(q_type, "INTERVIEW QUESTION — answer clearly and accurately.")
+
+    # Source context — tell the LLM where the input came from
+    if source == "voice":
+        source_ctx = (
+            "\n\n[INPUT SOURCE: VOICE TRANSCRIPT]\n"
+            "The interviewer spoke this question aloud. "
+            "Format your ENTIRE answer as bullet points — each bullet is one complete sentence "
+            "the candidate can speak naturally. **Bold** the key term in each bullet. "
+            "Sound like a confident human expert, not a textbook."
+        )
+    elif source in ("manual", "auto"):
+        source_ctx = (
+            "\n\n[INPUT SOURCE: SCREEN CAPTURE / OCR]\n"
+            "This text was captured from the interview screen. "
+            "Read it carefully — it may contain a coding problem, MCQ options, "
+            "a diagram description, or a written question. "
+            "Identify exactly what is being asked and respond accordingly."
+        )
+    else:
+        source_ctx = ""
+
+    return f"{ctx_blk}{story_blk}[{hint}]{source_ctx}\n\n{text}"
+
+
+def get_system_prompt(q_type: str, profile: dict | None = None) -> str:
+    """Return the system prompt for the given question type and profile."""
+    p = profile or DEFAULT_PROFILES["General AI"]
+    return _make_system_prompt(p)
+
+
+
+
+def classify_question(text: str) -> tuple[str, float]:
+    """
+    Classify question type. Returns (q_type, confidence) where confidence is 0.0-1.0.
+    High confidence = strong pattern match. Low = fell through to conceptual default.
+    """
+    t = text.lower()
+
+    # HR / logistics — check first, very specific patterns
+    hr_patterns = [
+        r'\bsalary\b', r'\bctc\b', r'\bexpected\s+ctc\b', r'\bcurrent\s+ctc\b',
+        r'\bnotice\s+period\b', r'\bjoin\b.*\bdate\b', r'\bjoining\s+date\b',
+        r'\brelocation\b', r'\blocation\b.*\bprefer', r'\bwork\s+from\s+home\b',
+        r'\bremote\b.*\bwork\b', r'\bshift\b.*\btiming\b', r'\bavailability\b',
+        r'\bwhen\s+can\s+you\s+(join|start)\b', r'\bcompensation\b',
+    ]
+    hr_hits = sum(1 for p in hr_patterns if _re.search(p, t))
+    if hr_hits >= 1:
+        return QT_HR, min(0.6 + hr_hits * 0.1, 1.0)
+
+    # True / False
+    if _re.search(r'\btrue\s+or\s+false\b|\btrue/false\b|\bstate\s+true\s+or\s+false\b', t):
+        return QT_TRUEFALSE, 0.95
+
+    # Behavioural
+    behavioural_patterns = [
+        r'\btell\s+me\s+about\s+a\s+time\b',
+        r'\bdescribe\s+a\s+(time|situation|moment|scenario)\b',
+        r'\bgive\s+(me\s+)?an\s+example\s+of\b',
+        r'\bhow\s+did\s+you\s+handle\b',
+        r'\bwhat\s+did\s+you\s+do\s+when\b',
+        r'\bmost\s+(challenging|difficult|proud|stressful)\b',
+        r'\bgreatest\s+(achievement|failure|mistake|success)\b',
+        r'\bworked\s+with\s+a\s+difficult\b',
+        r'\bconflict\s+with\s+a\s+(team|colleague|manager)\b',
+        r'\bwhat\s+motivates\s+you\b',
+        r'\bwhere\s+do\s+you\s+see\s+yourself\b',
+    ]
+    beh_hits = sum(1 for p in behavioural_patterns if _re.search(p, t))
+    if beh_hits >= 1:
+        return QT_BEHAVIOURAL, min(0.7 + beh_hits * 0.1, 1.0)
+
+    # MCQ
+    mcq_patterns = [
+        r'\b[a-d]\s*[).]\s+\w', r'\([a-d]\)\s+\w',
+        r'option\s+[a-d]\b',
+        r'\bchoose\s+(the\s+)?(correct|best|right)\b',
+        r'\bwhich\s+(of\s+the\s+following|one)\b',
+        r'\bselect\s+(the\s+)?(correct|best|all)\b',
+        r'\ball\s+of\s+the\s+above\b', r'\bnone\s+of\s+the\s+above\b',
+    ]
+    mcq_hits = sum(1 for p in mcq_patterns if _re.search(p, t))
+    if mcq_hits >= 1:
+        return QT_MCQ, min(0.7 + mcq_hits * 0.1, 1.0)
+
+    # Coding — BEFORE process/tradeoff
+    coding_keywords = [
+        r'\bwrite\s+(a\s+)?(function|program|code|class|method|algorithm|script)\b',
+        r'\bimplement\b', r'\bdefine\s+a\s+(function|class|method)\b',
+        r'\bfind\s+(the\s+)?(sum|max|min|count|length|index|median|mode)\b',
+        r'\bsort\b.*\b(array|list|string)\b', r'\breverse\b.*\b(string|array|list)\b',
+        r'\btime\s+complexity\b', r'\bbig.?o\b',
+        r'def\s+\w+\s*\(', r'class\s+\w+\s*[:(]',
+        r'#include|public\s+static|int\s+main',
+        r'\brecursi(on|ve)\b', r'\bdynamic\s+programming\b', r'\bmemoiz(e|ation)\b',
+        r'\blinked\s+list\b', r'\bbinary\s+(search|tree|heap)\b',
+        r'\bfibonacci\b', r'\bpalindrome\b', r'\banagram\b',
+        r'\btwo\s+sum\b', r'\bsliding\s+window\b', r'\btwo\s+pointer\b',
+        r'\bcan\s+you\s+(write|code|implement|create|build)\b',
+        r'\bhow\s+(do\s+you|would\s+you|to)\s+(write|code|implement|create)\b',
+        r'\bcode\s+(for|to|that|which)\b',
+        r'\bfunction\s+(to|that|for|which)\b',
+        r'\balgorithm\s+(to|for|that)\b',
+        r'\bwrite\s+(me\s+)?(a\s+)?(code|program|function|solution)\b',
+        r'\bgive\s+(me\s+)?(a\s+)?(code|solution|implementation)\b',
+        r'\b(stack|queue|heap|hash\s*map|hash\s*table|tree|graph)\b.*\b(implement|create|build|code)\b',
+        r'\bfactorial\b', r'\bprime\s+number\b',
+        r'\b(check|detect|find)\b.*\b(duplicate|cycle|loop|palindrome)\b',
+    ]
+    code_hits = sum(1 for p in coding_keywords if _re.search(p, t))
+    if code_hits >= 1:
+        return QT_CODING, min(0.65 + code_hits * 0.05, 1.0)
+
+    # Trade-off / comparison
+    tradeoff_patterns = [
+        r'\bcompare\b.*\band\b', r'\bdifference\s+between\b',
+        r'\bvs\.?\b', r'\bpros\s+and\s+cons\b',
+        r'\badvantages?\s+and\s+disadvantages?\b',
+        r'\bwhen\s+(would|should)\s+you\s+use\b',
+        r'\bwhich\s+(is\s+)?(better|faster|preferred|recommended)\b',
+        r'\btrade.?off\b',
+    ]
+    to_hits = sum(1 for p in tradeoff_patterns if _re.search(p, t))
+    if to_hits >= 1:
+        return QT_TRADEOFF, min(0.65 + to_hits * 0.1, 1.0)
+
+    # Process / how-to
+    process_patterns = [
+        r'\bhow\s+does\b.*\bwork\b',
+        r'\bexplain\s+the\s+(process|steps|flow|lifecycle|pipeline|architecture)\b',
+        r'\bwhat\s+(are\s+the\s+steps|happens\s+when)\b',
+        r'\bwalk\s+me\s+through\b',
+        r'\blifecycle\b', r'\bworkflow\b',
+        r'\bhow\s+would\s+you\s+design\b', r'\bdesign\s+a\s+system\b',
+    ]
+    proc_hits = sum(1 for p in process_patterns if _re.search(p, t))
+    if proc_hits >= 1:
+        return QT_PROCESS, min(0.65 + proc_hits * 0.1, 1.0)
+
+    # Math
+    math_patterns = [
+        r'\bcalculate\b', r'\bsolve\b', r'\bcompute\b',
+        r'\bderivative\b', r'\bintegral\b', r'\bprobability\b',
+        r'\bequation\b', r'\bmatrix\b', r'\beigenvalue\b',
+        r'=\s*\?', r'\bfind\s+the\s+value\b',
+        r'\d+\s*[\+\-\*\/\^]\s*\d+',
+    ]
+    math_hits = sum(1 for p in math_patterns if _re.search(p, t))
+    if math_hits >= 1:
+        return QT_MATH, min(0.65 + math_hits * 0.1, 1.0)
+
+    # Default — conceptual with low confidence
+    return QT_CONCEPTUAL, 0.4
+
+
+SYSTEM_PROMPT = get_system_prompt(QT_CONCEPTUAL)  # fallback constant
+
+# ─────────────────────────────────────────────────────────
+#  Per-model cooldown tracker  (thread-safe)
+# ─────────────────────────────────────────────────────────
+class CooldownTracker:
+    def __init__(self):
+        self._lock  = threading.Lock()
+        self._until: dict = {}
+
+    def mark_limited(self, key: str, secs: int = RATE_COOLDOWN):
+        with self._lock:
+            self._until[key] = time.monotonic() + secs
+        print(f"[RL] {key} rate-limited — cooldown {secs}s")
+
+    def is_available(self, key: str) -> bool:
+        with self._lock:
+            return time.monotonic() >= self._until.get(key, 0)
+
+    def secs_until(self, key: str) -> float:
+        with self._lock:
+            return max(0.0, self._until.get(key, 0) - time.monotonic())
+
+
+COOLDOWN = CooldownTracker()
+
+
+# ─────────────────────────────────────────────────────────
+#  Priority model selector — best model first, advance only on rate-limit
+#  Never rotates randomly. Stays on index 0 (best) until it's limited,
+#  then moves to index 1, then 2, etc. Resets back to best when it recovers.
+# ─────────────────────────────────────────────────────────
+class PriorityModelSelector:
+    def __init__(self, provider: str, models: list):
+        self.provider = provider
+        self._models  = list(models)   # ordered best -> moderate -> fallback
+        self._lock    = threading.Lock()
+
+    def current(self) -> str | None:
+        """Return the highest-priority available model, or None if all limited."""
+        with self._lock:
+            for m in self._models:
+                if COOLDOWN.is_available(f"{self.provider}:{m}"):
+                    return m
+        return None
+
+    # Keep next_available as alias so AIWorker code stays unchanged
+    def next_available(self) -> str | None:
+        return self.current()
+
+    def mark_limited(self, model: str):
+        COOLDOWN.mark_limited(f"{self.provider}:{model}")
+        best = self.current()
+        if best:
+            print(f"[MODEL] {self.provider}: switched to {best}")
+        else:
+            print(f"[MODEL] {self.provider}: all models limited")
+
+    def all_models(self) -> list:
+        return list(self._models)
+
+
+GROQ_ROT        = PriorityModelSelector("groq",        GROQ_MODELS)
+GEMINI_ROT      = PriorityModelSelector("gemini",      GEMINI_MODELS)
+MISTRAL_ROT     = PriorityModelSelector("mistral",     MISTRAL_MODELS)
+OPENROUTER_ROT  = PriorityModelSelector("openrouter",  OPENROUTER_MODELS)
+CEREBRAS_ROT    = PriorityModelSelector("cerebras",    CEREBRAS_MODELS)
+NVIDIA_ROT      = PriorityModelSelector("nvidia",      NVIDIA_MODELS)
+
+# ── Gemini SDK (google-genai) ─────────────────────────────
+try:
+    from google import genai as _genai
+    GEMINI_SDK = True
+except ImportError:
+    GEMINI_SDK = False
+
+
+# ─────────────────────────────────────────────────────────
+#  GPU-accelerated OCR pipeline
+# ─────────────────────────────────────────────────────────
+def _preprocess_np(arr: np.ndarray) -> np.ndarray:
+    """
+    Numpy-based resize + grayscale + contrast boost.
+    Avoids PIL round-trips for ~30% faster preprocessing.
+    """
+    h, w = arr.shape[:2]
+    # Determine target size
+    if w > OCR_MAX_WIDTH:
+        scale = OCR_MAX_WIDTH / w
+    elif OCR_SCALE < 1.0:
+        scale = OCR_SCALE
+    else:
+        scale = 1.0
+
+    if scale < 1.0:
+        new_w, new_h = int(w * scale), int(h * scale)
+        # Use PIL for resize (fastest available on CPU)
+        img = Image.fromarray(arr).resize((new_w, new_h), Image.BILINEAR)
+        arr = np.array(img)
+
+    # Grayscale via weighted sum (faster than PIL convert)
+    if arr.ndim == 3:
+        arr = (arr[..., 0] * 0.114 +
+               arr[..., 1] * 0.587 +
+               arr[..., 2] * 0.299).astype(np.uint8)
+
+    # Contrast stretch: clip to [p2, p98] then rescale
+    p2, p98 = np.percentile(arr, (2, 98))
+    if p98 > p2:
+        arr = np.clip((arr.astype(np.float32) - p2) / (p98 - p2) * 255, 0, 255).astype(np.uint8)
+
+    return arr
+
+
+def _ocr_easyocr(arr: np.ndarray) -> str:
+    """Run EasyOCR on a numpy array (GPU if available)."""
+    results = _easy_reader.readtext(arr, detail=0, paragraph=True)
+    return " ".join(results).strip()
+
+
+def _ocr_tesseract(arr: np.ndarray) -> str:
+    """Tesseract fallback — accepts numpy array directly."""
+    img = Image.fromarray(arr)
+    return pytesseract.image_to_string(
+        img, lang="eng", config=f"--psm {OCR_PSM} --oem 1"
+    ).strip()
+
+
+def capture_screen_text() -> str:
+    """
+    Capture screen (or defined OCR region), preprocess, then OCR.
+    Uses EasyOCR (GPU) if available, else Tesseract.
+    """
+    with mss.mss() as sct:
+        if _ocr_region:
+            shot = sct.grab(_ocr_region)
+        else:
+            shot = sct.grab(sct.monitors[1])
+
+    # Convert BGRA -> RGB via numpy (no PIL intermediate)
+    arr = np.frombuffer(shot.bgra, dtype=np.uint8).reshape(shot.height, shot.width, 4)
+    arr = arr[..., [2, 1, 0]]  # BGRA -> RGB (drop alpha)
+
+    arr = _preprocess_np(arr)
+
+    if EASYOCR_AVAILABLE:
+        return _ocr_easyocr(arr)
+    return _ocr_tesseract(arr)
+
+
+def text_sim(a: str, b: str) -> float:
+    if a == b:
+        return 1.0
+    return difflib.SequenceMatcher(None, a, b, autojunk=True).ratio()
+
+
+
+# ─────────────────────────────────────────────────────────
+#  Stealth helpers
+# ─────────────────────────────────────────────────────────
+def check_admin() -> bool:
+    try:
+        return ctypes.windll.shell32.IsUserAnAdmin() != 0
+    except Exception:
+        return False
+
+
+def check_windows_version() -> bool:
+    try:
+        build = int(platform.version().split(".")[-1])
+        ok    = build >= 19041
+        print(f"[{'OK' if ok else 'WARN'}] Windows build {build}")
+        return ok
+    except Exception:
+        return True
+
+
+def apply_stealth(hwnd: int, click_through: bool = True):
+    user32.SetWindowDisplayAffinity(
+        ctypes.wintypes.HWND(hwnd),
+        ctypes.wintypes.DWORD(WDA_EXCLUDEFROMCAPTURE)
+    )
+    ex  = user32.GetWindowLongW(ctypes.wintypes.HWND(hwnd), GWL_EXSTYLE)
+    new = (ex | WS_EX_LAYERED | WS_EX_TRANSPARENT) if click_through \
+          else ((ex | WS_EX_LAYERED) & ~WS_EX_TRANSPARENT)
+    user32.SetWindowLongW(ctypes.wintypes.HWND(hwnd), GWL_EXSTYLE, new)
+
+
+# ─────────────────────────────────────────────────────────
+#  AI Worker — rotation + full fallback chain
+# ─────────────────────────────────────────────────────────
+class AIWorker(QThread):
+    chunk_received = pyqtSignal(str)
+    finished       = pyqtSignal()
+    error          = pyqtSignal(str)
+    provider_info  = pyqtSignal(str)
+
+    def __init__(self, prompt: str, system: str, preferred: str,
+                 max_tokens: int = 4096,
+                 conversation_history: list | None = None,
+                 parent=None):
+        super().__init__(parent)
+        self.prompt               = prompt
+        self.system               = system
+        self.preferred            = preferred
+        self.max_tokens           = max_tokens
+        self.conversation_history = conversation_history or []  # list of {role, content}
+        self.full_response        = ""
+        self.used_provider        = ""
+        self.used_model           = ""
+
+    def _build_msgs(self) -> list:
+        """Build the full message list: system + conversation history + current prompt."""
+        msgs = [{"role": "system", "content": self.system}]
+        # Inject prior turns so the LLM has context of what it already said
+        for turn in self.conversation_history:
+            msgs.append({"role": turn["role"], "content": turn["content"]})
+        msgs.append({"role": "user", "content": self.prompt})
+        return msgs
+
+    def run(self):
+        chain    = [self.preferred] + [p for p in FALLBACK_CHAIN if p != self.preferred]
+        last_err = "All providers exhausted."
+        for provider in chain:
+            ok, err = self._try(provider)
+            if ok:
+                self.finished.emit()
+                return
+            last_err = err
+            print(f"[CHAIN] {provider} -> {err}")
+        self.error.emit(last_err)
+        self.finished.emit()
+
+    def _try(self, provider: str):
+        if provider == "groq":        return self._groq()
+        if provider == "gemini":      return self._gemini()
+        if provider == "mistral":     return self._mistral()
+        if provider == "openrouter":  return self._openrouter()
+        if provider == "cerebras":    return self._cerebras()
+        if provider == "nvidia":      return self._nvidia()
+        if provider == "lmstudio":    return self._openai_compat(LMSTUDIO_URL, LMSTUDIO_MODEL, None, "lmstudio")
+        return self._ollama()
+
+    # ── Groq ─────────────────────────────────────────────
+    def _groq(self):
+        if not GROQ_KEYS.has_keys():
+            return False, "Groq key not set."
+
+        MAX_RETRIES = 3
+        for attempt in range(MAX_RETRIES):
+            api_key, token = GROQ_KEYS.acquire()
+            if not api_key:
+                return False, "All Groq keys rate-limited."
+            model = GROQ_ROT.next_available()
+            if model is None:
+                GROQ_KEYS.release(api_key)
+                return False, "All Groq models rate-limited."
+
+            msgs = self._build_msgs()
+            self.used_provider = "groq"
+            self.used_model    = model
+            self.provider_info.emit(f"groq:{model}")
+
+            if GROQ_SDK:
+                try:
+                    client = GroqClient(api_key=api_key)
+                    stream = client.chat.completions.create(
+                        model=model, messages=msgs,
+                        stream=True, max_tokens=4096, temperature=0.2,
+                    )
+                    for chunk in stream:
+                        t = chunk.choices[0].delta.content or ""
+                        if t:
+                            self.full_response += t
+                            self.chunk_received.emit(t)
+                    GROQ_KEYS.release(api_key)
+                    return True, ""
+                except Exception as exc:
+                    e = str(exc)
+                    if "429" in e or "rate" in e.lower():
+                        GROQ_ROT.mark_limited(model)
+                        GROQ_KEYS.mark_limited(api_key)
+                        backoff = 0.5 * (2 ** attempt)
+                        time.sleep(backoff)
+                        continue
+                    GROQ_KEYS.release(api_key)
+                    print(f"[WARN] Groq SDK: {exc}")
+
+            ok, err = self._http(GROQ_API_URL, model, api_key, msgs, "groq")
+            if not ok and "rate" in err.lower():
+                GROQ_ROT.mark_limited(model)
+                GROQ_KEYS.mark_limited(api_key)
+                backoff = 0.5 * (2 ** attempt)
+                time.sleep(backoff)
+                continue
+            GROQ_KEYS.release(api_key)
+            return ok, err
+
+        return False, "Groq: max retries exceeded."
+
+    # ── Gemini ────────────────────────────────────────────
+    def _gemini(self):
+        if not GEMINI_KEYS.has_keys():
+            return False, "Gemini key not set."
+
+        MAX_RETRIES = 3
+        for attempt in range(MAX_RETRIES):
+            api_key, token = GEMINI_KEYS.acquire()
+            if not api_key:
+                return False, "All Gemini keys rate-limited."
+            model = GEMINI_ROT.next_available()
+            if model is None:
+                GEMINI_KEYS.release(api_key)
+                return False, "All Gemini models rate-limited."
+
+            self.used_provider = "gemini"
+            self.used_model    = model
+            self.provider_info.emit(f"gemini:{model}")
+
+            if GEMINI_SDK:
+                try:
+                    client = _genai.Client(api_key=api_key)
+                    contents = f"{self.system}\n\n{self.prompt}"
+                    response = client.models.generate_content_stream(
+                        model=model,
+                        contents=contents,
+                        config=_genai.types.GenerateContentConfig(
+                            temperature=0.2,
+                            max_output_tokens=4096,
+                        ),
+                    )
+                    for chunk in response:
+                        t = chunk.text or ""
+                        if t:
+                            self.full_response += t
+                            self.chunk_received.emit(t)
+                    GEMINI_KEYS.release(api_key)
+                    return True, ""
+                except Exception as exc:
+                    e = str(exc)
+                    if "429" in e or "quota" in e.lower() or "rate" in e.lower():
+                        GEMINI_ROT.mark_limited(model)
+                        GEMINI_KEYS.mark_limited(api_key)
+                        backoff = 0.5 * (2 ** attempt)
+                        time.sleep(backoff)
+                        continue
+                    if "API_KEY_INVALID" in e or "401" in e:
+                        GEMINI_KEYS.mark_limited(api_key, secs=3600)
+                        GEMINI_KEYS.release(api_key)
+                        continue
+                    GEMINI_KEYS.release(api_key)
+                    print(f"[WARN] Gemini SDK: {exc}")
+                    return False, str(exc)
+
+            # HTTP fallback
+            url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
+                   f"{model}:streamGenerateContent?key={api_key}")
+            payload = {
+                "contents": [{"parts": [{"text": f"{self.system}\n\n{self.prompt}"}]}],
+                "generationConfig": {"temperature": 0.2, "maxOutputTokens": 4096},
+            }
+            try:
+                with requests.post(url, json=payload, stream=True, timeout=90) as r:
+                    if r.status_code == 429:
+                        GEMINI_ROT.mark_limited(model)
+                        GEMINI_KEYS.mark_limited(api_key)
+                        backoff = 0.5 * (2 ** attempt)
+                        time.sleep(backoff)
+                        continue
+                    r.raise_for_status()
+                    buf = ""
+                    for chunk in r.iter_content(chunk_size=64):
+                        buf += chunk.decode("utf-8", errors="ignore")
+                        while True:
+                            try:
+                                obj, idx = json.JSONDecoder().raw_decode(buf.lstrip(",[\n"))
+                                buf = buf[idx:].lstrip(",\n")
+                                t = (obj.get("candidates", [{}])[0]
+                                        .get("content", {})
+                                        .get("parts", [{}])[0]
+                                        .get("text", ""))
+                                if t:
+                                    self.full_response += t
+                                    self.chunk_received.emit(t)
+                            except (json.JSONDecodeError, IndexError):
+                                break
+                GEMINI_KEYS.release(api_key)
+                return True, ""
+            except Exception as exc:
+                GEMINI_KEYS.release(api_key)
+                return False, str(exc)
+
+        return False, "Gemini: max retries exceeded."
+
+    # ── Mistral ──────────────────────────────────────────
+    def _mistral(self):
+        if not MISTRAL_KEYS.has_keys():
+            return False, "Mistral key not set."
+
+        MAX_RETRIES = 3
+        for attempt in range(MAX_RETRIES):
+            api_key, token = MISTRAL_KEYS.acquire()
+            if not api_key:
+                return False, "All Mistral keys rate-limited."
+            model = MISTRAL_ROT.next_available()
+            if model is None:
+                MISTRAL_KEYS.release(api_key)
+                return False, "All Mistral models rate-limited."
+
+            msgs = self._build_msgs()
+            self.used_provider = "mistral"
+            self.used_model    = model
+            self.provider_info.emit(f"mistral:{model}")
+
+            if MISTRAL_SDK:
+                try:
+                    client = MistralClient(api_key=api_key)
+                    with client.chat.stream(model=model, messages=msgs, max_tokens=4096) as stream:
+                        for event in stream:
+                            try:
+                                delta = event.data.choices[0].delta.content
+                            except Exception:
+                                delta = None
+                            if delta:
+                                self.full_response += delta
+                                self.chunk_received.emit(delta)
+                    MISTRAL_KEYS.release(api_key)
+                    return True, ""
+                except Exception as exc:
+                    e = str(exc)
+                    if "429" in e or "rate" in e.lower():
+                        MISTRAL_ROT.mark_limited(model)
+                        MISTRAL_KEYS.mark_limited(api_key)
+                        backoff = 0.5 * (2 ** attempt)
+                        time.sleep(backoff)
+                        continue
+                    MISTRAL_KEYS.release(api_key)
+                    print(f"[WARN] Mistral SDK: {exc}")
+
+            ok, err = self._http(MISTRAL_API_URL, model, api_key, msgs, "mistral")
+            if not ok and "rate" in err.lower():
+                MISTRAL_ROT.mark_limited(model)
+                MISTRAL_KEYS.mark_limited(api_key)
+                backoff = 0.5 * (2 ** attempt)
+                time.sleep(backoff)
+                continue
+            MISTRAL_KEYS.release(api_key)
+            return ok, err
+
+        return False, "Mistral: max retries exceeded."
+
+    # ── OpenRouter (27+ free models, :free suffix) ───────
+    def _openrouter(self):
+        if not OPENROUTER_KEYS.has_keys():
+            return False, "OpenRouter key not set."
+        MAX_RETRIES = 3
+        for attempt in range(MAX_RETRIES):
+            api_key, _ = OPENROUTER_KEYS.acquire()
+            if not api_key:
+                return False, "All OpenRouter keys rate-limited."
+            model = OPENROUTER_ROT.next_available()
+            if model is None:
+                OPENROUTER_KEYS.release(api_key)
+                return False, "All OpenRouter models rate-limited."
+            self.used_provider = "openrouter"
+            self.used_model    = model
+            self.provider_info.emit(f"openrouter:{model}")
+            # OpenRouter requires extra headers for app identification
+            headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+                "HTTP-Referer": "https://github.com/ghostoverlay",
+                "X-Title": "GhostOverlay",
+            }
+            payload = {"model": model, "messages": self._build_msgs(),
+                       "stream": True, "max_tokens": self.max_tokens, "temperature": 0.2}
+            try:
+                with requests.post(OPENROUTER_API_URL, json=payload,
+                                   headers=headers, stream=True, timeout=90) as r:
+                    if r.status_code == 429:
+                        OPENROUTER_ROT.mark_limited(model)
+                        OPENROUTER_KEYS.mark_limited(api_key)
+                        time.sleep(0.5 * (2 ** attempt))
+                        continue
+                    r.raise_for_status()
+                    buf = ""
+                    for raw_bytes in r.iter_content(chunk_size=64):
+                        buf += raw_bytes.decode("utf-8", errors="ignore")
+                        while "\n" in buf:
+                            line, buf = buf.split("\n", 1)
+                            line = line.strip()
+                            if not line or not line.startswith("data: "):
+                                continue
+                            chunk = line[6:]
+                            if chunk.strip() == "[DONE]":
+                                OPENROUTER_KEYS.release(api_key)
+                                return True, ""
+                            try:
+                                t = (json.loads(chunk).get("choices", [{}])[0]
+                                     .get("delta", {}).get("content", ""))
+                                if t:
+                                    self.full_response += t
+                                    self.chunk_received.emit(t)
+                            except json.JSONDecodeError:
+                                continue
+                OPENROUTER_KEYS.release(api_key)
+                return True, ""
+            except Exception as exc:
+                OPENROUTER_KEYS.release(api_key)
+                return False, str(exc)
+        return False, "OpenRouter: max retries exceeded."
+
+    # ── Cerebras (OpenAI-compatible, ultra-fast) ──────────
+    def _cerebras(self):
+        if not CEREBRAS_KEYS.has_keys():
+            return False, "Cerebras key not set."
+        api_key, _ = CEREBRAS_KEYS.acquire()
+        if not api_key:
+            return False, "All Cerebras keys rate-limited."
+        model = CEREBRAS_ROT.next_available()
+        if model is None:
+            CEREBRAS_KEYS.release(api_key)
+            return False, "All Cerebras models rate-limited."
+        self.used_provider = "cerebras"
+        self.used_model    = model
+        self.provider_info.emit(f"cerebras:{model}")
+        ok, err = self._http(CEREBRAS_API_URL, model, api_key,
+                             self._build_msgs(), "cerebras")
+        if not ok and "rate" in err.lower():
+            CEREBRAS_ROT.mark_limited(model)
+            CEREBRAS_KEYS.mark_limited(api_key)
+        else:
+            CEREBRAS_KEYS.release(api_key)
+        return ok, err
+
+    # ── NVIDIA NIM (OpenAI-compatible, 1000 free credits) ─
+    def _nvidia(self):
+        if not NVIDIA_KEYS.has_keys():
+            return False, "NVIDIA key not set."
+        MAX_RETRIES = 3
+        for attempt in range(MAX_RETRIES):
+            api_key, _ = NVIDIA_KEYS.acquire()
+            if not api_key:
+                return False, "All NVIDIA keys rate-limited."
+            model = NVIDIA_ROT.next_available()
+            if model is None:
+                NVIDIA_KEYS.release(api_key)
+                return False, "All NVIDIA models rate-limited."
+            self.used_provider = "nvidia"
+            self.used_model    = model
+            self.provider_info.emit(f"nvidia:{model}")
+            ok, err = self._http(NVIDIA_API_URL, model, api_key,
+                                 self._build_msgs(), "nvidia")
+            if not ok and "rate" in err.lower():
+                NVIDIA_ROT.mark_limited(model)
+                NVIDIA_KEYS.mark_limited(api_key)
+                time.sleep(0.5 * (2 ** attempt))
+                continue
+            NVIDIA_KEYS.release(api_key)
+            return ok, err
+        return False, "NVIDIA: max retries exceeded."
+
+    # ── Ollama ───────────────────────────────────────────
+    def _ollama(self):
+        self.used_provider = "ollama"
+        self.used_model    = OLLAMA_MODEL
+        self.provider_info.emit(f"ollama:{OLLAMA_MODEL}")
+        payload = {
+            "model": OLLAMA_MODEL, "prompt": self.prompt,
+            "system": self.system, "stream": True,
+            "options": {"temperature": 0.2, "num_predict": 1024},
+        }
+        try:
+            with requests.post(OLLAMA_URL, json=payload, stream=True, timeout=90) as r:
+                r.raise_for_status()
+                for line in r.iter_lines():
+                    if not line: continue
+                    d = json.loads(line)
+                    t = d.get("response", "")
+                    if t:
+                        self.full_response += t
+                        self.chunk_received.emit(t)
+                    if d.get("done"): break
+            return True, ""
+        except requests.exceptions.ConnectionError:
+            return False, "Ollama not running."
+        except Exception as exc:
+            return False, str(exc)
+
+    # ── LM Studio / generic ──────────────────────────────
+    def _openai_compat(self, url, model, key, label):
+        self.used_provider = label
+        self.used_model    = model
+        self.provider_info.emit(f"{label}:{model}")
+        msgs = self._build_msgs()
+        return self._http(url, model, key, msgs, label)
+
+    # ── Shared HTTP streaming ────────────────────────────
+    def _http(self, url, model, key, msgs, label=""):
+        headers = {"Content-Type": "application/json"}
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        payload = {"model": model, "messages": msgs,
+                   "stream": True, "max_tokens": 4096, "temperature": 0.2}
+        try:
+            with requests.post(url, json=payload, headers=headers,
+                               stream=True, timeout=90) as r:
+                if r.status_code == 429:
+                    return False, f"rate limit {label}:{model}"
+                r.raise_for_status()
+                # iter_content(64) gives lower TTFT than iter_lines()
+                buf = ""
+                for raw_bytes in r.iter_content(chunk_size=64):
+                    buf += raw_bytes.decode("utf-8", errors="ignore")
+                    while "\n" in buf:
+                        line, buf = buf.split("\n", 1)
+                        line = line.strip()
+                        if not line or not line.startswith("data: "):
+                            continue
+                        chunk = line[6:]
+                        if chunk.strip() == "[DONE]":
+                            return True, ""
+                        try:
+                            t = (json.loads(chunk)
+                                 .get("choices", [{}])[0]
+                                 .get("delta", {})
+                                 .get("content", ""))
+                            if t:
+                                self.full_response += t
+                                self.chunk_received.emit(t)
+                        except json.JSONDecodeError:
+                            continue
+            return True, ""
+        except requests.exceptions.ConnectionError:
+            return False, f"Cannot reach {url}"
+        except requests.exceptions.Timeout:
+            return False, f"{label} timeout"
+        except Exception as exc:
+            return False, str(exc)
+
+
+
+# ─────────────────────────────────────────────────────────
+#  Voice input — AssemblyAI Real-Time Streaming
+#  WASAPI loopback (interviewer audio only, no mic)
+#  Captures the digital audio stream going to speakers/headphones.
+#  Works with Zoom, Teams, Meet, any browser-based interview platform.
+#  Ultra-fast LLM response when interviewer stops speaking.
+# ─────────────────────────────────────────────────────────
+try:
+    import pyaudiowpatch as _pawp
+    WASAPI_AVAILABLE = True
+except ImportError:
+    WASAPI_AVAILABLE = False
+
+try:
+    import websockets
+    import asyncio
+    ASSEMBLYAI_AVAILABLE = True
+except ImportError:
+    ASSEMBLYAI_AVAILABLE = False
+
+# SpeechRecognition mic fallback
+try:
+    import speech_recognition as _sr
+    SR_AVAILABLE = True
+except ImportError:
+    SR_AVAILABLE = False
+
+
+class VoiceWorker(QThread):
+    """
+    WASAPI loopback → AssemblyAI Universal Streaming v3
+
+    Modes:
+      - Continuous (voice toggle): streams always, fires LLM on every end_of_turn
+      - PTT (push-to-talk):        ptt_start()/ptt_stop() gate audio sending;
+                                   on ptt_stop a Terminate is sent so AssemblyAI
+                                   flushes the final transcript immediately
+    """
+    transcript_ready   = pyqtSignal(str)
+    status_update      = pyqtSignal(str)
+    partial_transcript = pyqtSignal(str)
+
+    SAMPLE_RATE   = 16000
+    CHUNK_MS      = 100       # 100 ms chunks → low latency
+    MIN_CHARS     = 6         # very short threshold so nothing is dropped
+    SILENCE_RATIO = 0.008     # send even quiet audio so AssemblyAI sees silence gaps
+
+    def __init__(self, api_key: str, device_index: int = None,
+                 language: str = "en", ptt_mode: bool = False, parent=None):
+        super().__init__(parent)
+        self._running       = True
+        self._api_key       = api_key
+        self._device_index  = device_index
+        self._language      = language
+        self._ptt_mode      = ptt_mode
+        self._ptt_recording = False
+        self._ws            = None
+        self._loop          = None
+        self._current_transcript  = ""   # latest partial (display only)
+        self._ptt_accumulated     = []   # all finals collected during PTT hold
+        self._last_final_time     = 0.0
+
+    # ── PTT controls (called from UI thread) ─────────────
+    def ptt_start(self):
+        """Key pressed — clear accumulator and start sending audio."""
+        self._ptt_recording   = True
+        self._current_transcript = ""
+        self._ptt_accumulated    = []   # fresh slate for this hold
+
+    def ptt_stop(self):
+        """Key released — stop audio, send Terminate so AssemblyAI flushes last sentence."""
+        self._ptt_recording = False
+        if self._loop and self._ws:
+            asyncio.run_coroutine_threadsafe(self._send_terminate(), self._loop)
+
+    async def _send_terminate(self):
+        try:
+            if self._ws:
+                await self._ws.send(json.dumps({"type": "Terminate"}))
+                print("[PTT] Terminate sent — waiting for final transcript")
+        except Exception as exc:
+            print(f"[PTT] Terminate error: {exc}")
+
+    def stop(self):
+        """Shut down the worker entirely."""
+        self._running = False
+        self._ptt_recording = False
+        if self._loop and self._ws:
+            asyncio.run_coroutine_threadsafe(self._close_ws(), self._loop)
+
+    async def _close_ws(self):
+        try:
+            if self._ws:
+                await self._ws.send(json.dumps({"type": "Terminate"}))
+                await asyncio.sleep(0.3)
+                await self._ws.close()
+        except Exception:
+            pass
+
+    # ── Entry point ──────────────────────────────────────
+    def run(self):
+        if not self._api_key or self._api_key == "your_assemblyai_api_key_here":
+            self.status_update.emit("🎙 AssemblyAI API key missing in config.ini")
+            return
+        if WASAPI_AVAILABLE and ASSEMBLYAI_AVAILABLE:
+            self._run_assemblyai()
+        elif SR_AVAILABLE:
+            self.status_update.emit("🎙 WASAPI not found — using mic fallback")
+            self._run_sr_fallback()
+        else:
+            self.status_update.emit("🎙 Install: pip install PyAudioWPatch websockets")
+
+    # ── AssemblyAI streaming ──────────────────────────────
+    def _run_assemblyai(self):
+        self._loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self._loop)
+        try:
+            self._loop.run_until_complete(self._stream_audio())
+        except Exception as exc:
+            import traceback
+            self.status_update.emit(f"🎙 Stream error: {exc}")
+            traceback.print_exc()
+        finally:
+            self._loop.close()
+
+    async def _stream_audio(self):
+        p = _pawp.PyAudio()
+
+        # ── Device selection ──────────────────────────────
+        if self._device_index is not None:
+            try:
+                device = p.get_device_info_by_index(self._device_index)
+                print(f"[VOICE] Device {self._device_index}: {device['name']}")
+                self.status_update.emit(f"🎙 Device {self._device_index}: {device['name'][:28]}")
+            except Exception as exc:
+                self.status_update.emit(f"🎙 Device {self._device_index} not found: {exc}")
+                p.terminate(); return
+        else:
+            device = self._find_loopback(p)
+            if device is None:
+                self.status_update.emit("🎙 No WASAPI loopback found")
+                p.terminate(); return
+            self.status_update.emit(f"🎙 Loopback: {device['name'][:28]}")
+
+        dev_rate   = int(device["defaultSampleRate"])
+        dev_ch     = device["maxInputChannels"]
+        dev_idx    = self._device_index if self._device_index is not None else device["index"]
+        chunk_size = int(dev_rate * self.CHUNK_MS / 1000)
+
+        # ── Open audio stream ─────────────────────────────
+        try:
+            stream = p.open(
+                format=_pawp.paFloat32, channels=dev_ch, rate=dev_rate,
+                input=True, input_device_index=dev_idx,
+                frames_per_buffer=chunk_size,
+            )
+            print(f"[VOICE] Stream open: {dev_rate}Hz ch={dev_ch} chunk={chunk_size}")
+        except Exception as exc:
+            self.status_update.emit(f"🎙 Stream open failed: {exc}")
+            p.terminate(); return
+
+        # ── Build WebSocket URL ───────────────────────────
+        lang_models = {
+            "hi": "universal-streaming-hindi",
+            "es": "universal-streaming-spanish",
+            "fr": "universal-streaming-french",
+            "de": "universal-streaming-german",
+        }
+        speech_model = lang_models.get(self._language, "universal-streaming-english")
+        from urllib.parse import urlencode
+        url = (f"wss://streaming.assemblyai.com/v3/ws?"
+               f"{urlencode({'sample_rate': self.SAMPLE_RATE, 'speech_model': speech_model, 'format_turns': 'true'})}")
+
+        mode_label = "PTT" if self._ptt_mode else "continuous"
+        print(f"[VOICE] Connecting ({mode_label}) → {url}")
+
+        # ── Connection loop with auto-reconnect ───────────
+        retry = 0
+        while self._running and retry < 5:
+            try:
+                async with websockets.connect(
+                    url,
+                    additional_headers={"Authorization": self._api_key},
+                    ping_interval=None,
+                    open_timeout=10,
+                ) as ws:
+                    self._ws = ws
+                    retry = 0
+                    self.status_update.emit(
+                        f"🎙 Ready ({'hold ' + PTT_KEY.upper() if self._ptt_mode else 'listening…'})"
+                    )
+
+                    receiver = asyncio.create_task(self._receive_transcripts(ws))
+                    try:
+                        while self._running:
+                            raw = await self._loop.run_in_executor(
+                                None,
+                                lambda: stream.read(chunk_size, exception_on_overflow=False)
+                            )
+
+                            # PTT mode: only send while key is held
+                            if self._ptt_mode and not self._ptt_recording:
+                                await asyncio.sleep(0.01)
+                                continue
+
+                            arr = np.frombuffer(raw, dtype=np.float32)
+                            if dev_ch > 1:
+                                arr = arr.reshape(-1, dev_ch).mean(axis=1)
+                            if dev_rate != self.SAMPLE_RATE:
+                                n = int(len(arr) * self.SAMPLE_RATE / dev_rate)
+                                arr = np.interp(
+                                    np.linspace(0, len(arr) - 1, n),
+                                    np.arange(len(arr)), arr
+                                ).astype(np.float32)
+
+                            pcm16 = (arr * 32767).astype(np.int16)
+                            rms = float(np.sqrt(np.mean(arr ** 2)))
+                            if rms > 0.02:
+                                print(f"[VOICE] RMS={rms:.4f}")
+                            await ws.send(pcm16.tobytes())
+
+                    except websockets.exceptions.ConnectionClosed as e:
+                        print(f"[VOICE] Closed: {e}")
+                        retry += 1
+                        await asyncio.sleep(1)
+                        continue
+                    finally:
+                        receiver.cancel()
+                        try:
+                            await receiver
+                        except asyncio.CancelledError:
+                            pass
+
+            except Exception as exc:
+                import traceback
+                self.status_update.emit(f"🎙 Error: {exc}")
+                print(f"[VOICE ERROR] {exc}")
+                traceback.print_exc()
+                retry += 1
+                if retry < 5:
+                    await asyncio.sleep(min(2 * retry, 8))
+
+        stream.stop_stream(); stream.close(); p.terminate()
+        if retry >= 5:
+            self.status_update.emit("🎙 Stopped after repeated errors")
+
+    async def _receive_transcripts(self, ws):
+        import time
+        try:
+            async for msg in ws:
+                data = json.loads(msg)
+                t = data.get("type")
+
+                if t == "Begin":
+                    print(f"[VOICE] Session: {data.get('id','')[:12]}")
+                    continue
+
+                elif t == "Turn":
+                    text     = data.get("transcript", "").strip()
+                    is_final = data.get("end_of_turn", False)
+                    if not text:
+                        continue
+
+                    # Always show latest partial in UI
+                    self._current_transcript = text
+                    self.partial_transcript.emit(text)
+                    self.status_update.emit(f"🎙 {text[:70]}…")
+
+                    if is_final:
+                        print(f"[VOICE] Final turn: {text}")
+                        if self._ptt_mode:
+                            # PTT: accumulate — don't emit yet, wait for Termination
+                            self._ptt_accumulated.append(text)
+                            print(f"[PTT] Accumulated {len(self._ptt_accumulated)} turn(s)")
+                        else:
+                            # Continuous mode: emit each final immediately
+                            now = time.time()
+                            if len(text) >= self.MIN_CHARS and now - self._last_final_time > 0.3:
+                                self._last_final_time = now
+                                self.partial_transcript.emit(f"✓ {text}")
+                                self.transcript_ready.emit(text)
+                        self._current_transcript = ""
+
+                elif t == "Termination":
+                    print(f"[VOICE] Termination received")
+                    if self._ptt_mode:
+                        # Also grab any pending partial that wasn't finalised yet
+                        pending = self._current_transcript.strip()
+                        if pending and pending not in self._ptt_accumulated:
+                            self._ptt_accumulated.append(pending)
+
+                        full_text = " ".join(self._ptt_accumulated).strip()
+                        print(f"[PTT] Full accumulated text ({len(full_text)} chars): {full_text}")
+                        if full_text and len(full_text) >= self.MIN_CHARS:
+                            self.partial_transcript.emit(f"✓ {full_text}")
+                            self.transcript_ready.emit(full_text)
+                        elif not full_text:
+                            self.status_update.emit("🎙 PTT — nothing captured")
+                        self._ptt_accumulated = []
+                    else:
+                        # Continuous: flush any pending partial
+                        pending = self._current_transcript.strip()
+                        if pending and len(pending) >= self.MIN_CHARS:
+                            self.partial_transcript.emit(f"✓ {pending}")
+                            self.transcript_ready.emit(pending)
+
+                    self._current_transcript = ""
+                    self.status_update.emit("🎙 Session ended")
+                    break
+
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            print(f"[VOICE ERROR] Receive: {exc}")
+            self.status_update.emit(f"🎙 Receive error: {exc}")
+
+    def _find_loopback(self, p):
+        try:
+            wasapi      = p.get_host_api_info_by_type(_pawp.paWASAPI)
+            default_out = p.get_device_info_by_index(wasapi["defaultOutputDevice"])
+            for i in range(p.get_device_count()):
+                dev = p.get_device_info_by_index(i)
+                if dev.get("isLoopbackDevice") and default_out["name"] in dev["name"]:
+                    dev["index"] = i
+                    return dev
+        except Exception as exc:
+            self.status_update.emit(f"🎙 WASAPI enum: {exc}")
+        return None
+
+    def _run_sr_fallback(self):
+        r = _sr.Recognizer()
+        r.energy_threshold = 300
+        r.dynamic_energy_threshold = True
+        with _sr.Microphone() as src:
+            r.adjust_for_ambient_noise(src, duration=1)
+            self.status_update.emit("🎙 Mic fallback — listening…")
+            while self._running:
+                try:
+                    audio = r.listen(src, timeout=8, phrase_time_limit=15)
+                    text  = r.recognize_google(audio)
+                    if len(text) >= self.MIN_CHARS:
+                        self.transcript_ready.emit(text)
+                except _sr.WaitTimeoutError:
+                    pass
+                except Exception as exc:
+                    self.status_update.emit(f"🎙 SR err: {exc}")
+
+
+# ─────────────────────────────────────────────────────────
+#  Auto-detect worker — ultra-responsive rewrite
+#  Logic:
+#    1. Poll every AUTO_POLL seconds (now 1s)
+#    2. Any meaningful change → start debounce timer
+#    3. After AUTO_DEBOUNCE seconds of stability OR
+#       if change is large enough → fire immediately
+#    4. Never block on a running AI query — queue latest text
+# ─────────────────────────────────────────────────────────
+class AutoDetectWorker(QThread):
+    question_changed = pyqtSignal(str)
+    status_update    = pyqtSignal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._running      = True
+        self._busy         = False    # set True while AI is processing
+        self._last_sent    = ""
+        self._last_ocr     = ""
+        self._pending_text = ""
+        self._pending_time = 0.0      # time when pending text was first seen
+        self._lock         = threading.Lock()
+
+    def set_busy(self, busy: bool):
+        """Called from main thread when AI worker starts/finishes."""
+        self._busy = busy
+
+    def run(self):
+        self.status_update.emit("👁 Auto: watching")
+        while self._running:
+            t0 = time.time()
+
+            # Skip OCR entirely while AI is busy — saves CPU and avoids queue spam
+            if self._busy:
+                time.sleep(AUTO_POLL)
+                continue
+
+            try:
+                future = _ocr_pool.submit(capture_screen_text)
+                cur    = future.result(timeout=20)
+            except Exception as exc:
+                self.status_update.emit(f"OCR err: {exc}")
+                time.sleep(AUTO_POLL)
+                continue
+
+            if cur:
+                self._process(cur)
+
+            elapsed = time.time() - t0
+            time.sleep(max(0.1, AUTO_POLL - elapsed))
+
+    def _process(self, cur: str):
+        now = time.time()
+
+        # Check if a pending debounce has expired (must check BEFORE updating _last_ocr)
+        if self._pending_text and cur == self._last_ocr:
+            if (now - self._pending_time) >= AUTO_DEBOUNCE:
+                self._fire(self._pending_text)
+            return
+
+        # Nothing changed
+        if cur == self._last_ocr:
+            return
+
+        self._last_ocr = cur
+
+        sim     = text_sim(self._last_sent, cur)
+        ch_diff = abs(len(cur) - len(self._last_sent))
+
+        # Not enough change — ignore
+        if sim >= AUTO_SIM and ch_diff < AUTO_MIN_CHARS:
+            return
+
+        # Large change — fire immediately
+        if sim < 0.60 or ch_diff > 200:
+            self.status_update.emit("👁 Big change — firing!")
+            self._fire(cur)
+            return
+
+        # Medium change — start debounce timer (only set _pending_time when text CHANGES)
+        if cur != self._pending_text:
+            self._pending_text = cur
+            self._pending_time = now   # timestamp of first observation of this text
+            self.status_update.emit("👁 Change detected — debouncing…")
+
+    def _fire(self, text: str):
+        self._last_sent    = text
+        self._pending_text = ""
+        self._pending_time = 0.0
+        self.status_update.emit("👁 Querying AI…")
+        self.question_changed.emit(text)
+
+    def reset_baseline(self, text: str = ""):
+        with self._lock:
+            self._last_sent    = text
+            self._last_ocr     = text
+            self._pending_text = ""
+            self._pending_time = 0.0
+
+    def stop(self):
+        self._running = False
+
+
+# ─────────────────────────────────────────────────────────
+#  OCR Region Picker — full-screen drag overlay
+# ─────────────────────────────────────────────────────────
+#  OCR Region Picker — full-screen drag overlay
+# ─────────────────────────────────────────────────────────
+class _OCRRegionPicker(QWidget):
+    region_selected = pyqtSignal(dict)
+    cancelled       = pyqtSignal()
+
+    def __init__(self):
+        super().__init__(None)   # top-level, no parent
+        self.setWindowFlags(
+            Qt.FramelessWindowHint |
+            Qt.WindowStaysOnTopHint |
+            Qt.Tool
+        )
+        # Semi-transparent black background — no WA_TranslucentBackground
+        # (avoids compositor issues on Windows)
+        self.setStyleSheet("background: rgba(0,0,0,0);")
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setCursor(Qt.CrossCursor)
+        self._start   = None
+        self._end     = None
+        self._drawing = False
+        self._done    = False   # guard: emit only once
+
+        # Cover all screens
+        from PyQt5.QtWidgets import QApplication as _QApp
+        vg = _QApp.primaryScreen().virtualGeometry()
+        self.setGeometry(vg)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self.setFocus()          # ensure keyboard events arrive
+        self.activateWindow()
+
+    def paintEvent(self, e):
+        from PyQt5.QtGui import QPainter, QColor, QPen, QFont
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+
+        # Dark overlay over everything
+        p.fillRect(self.rect(), QColor(0, 0, 0, 140))
+
+        if self._start and self._end:
+            r = self._rect()
+            # Cut out selected region (show screen through)
+            p.setCompositionMode(QPainter.CompositionMode_Clear)
+            p.fillRect(r, QColor(0, 0, 0, 0))
+            p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+            # Blue border around selection
+            p.setPen(QPen(QColor(59, 130, 246), 2))
+            p.drawRect(r)
+            # Size label above selection
+            p.setPen(QColor(255, 255, 255))
+            p.setFont(QFont("Segoe UI", 11, QFont.Bold))
+            label = f"  {r.width()} × {r.height()}  "
+            lx = r.x()
+            ly = r.y() - 22 if r.y() > 30 else r.y() + r.height() + 6
+            p.fillRect(lx, ly, len(label) * 8, 20, QColor(30, 80, 200, 200))
+            p.drawText(lx + 4, ly + 14, f"{r.width()} × {r.height()}")
+        else:
+            # Instructions
+            p.setPen(QColor(255, 255, 255))
+            p.setFont(QFont("Segoe UI", 16, QFont.Bold))
+            p.drawText(self.rect(), Qt.AlignCenter,
+                       "Drag to select OCR region\n\n"
+                       "Esc = cancel    Enter = reset to full screen")
+
+    def _rect(self):
+        from PyQt5.QtCore import QRect
+        x1, y1 = self._start.x(), self._start.y()
+        x2, y2 = self._end.x(),   self._end.y()
+        return QRect(min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1))
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self._start   = e.pos()
+            self._end     = e.pos()
+            self._drawing = True
+
+    def mouseMoveEvent(self, e):
+        if self._drawing:
+            self._end = e.pos()
+            self.update()
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton and self._drawing and not self._done:
+            self._drawing = False
+            self._end = e.pos()
+            r = self._rect()
+            if r.width() > 20 and r.height() > 20:
+                self._done = True
+                region = {"left": r.x(), "top": r.y(),
+                          "width": r.width(), "height": r.height()}
+                # Emit BEFORE close — WA_DeleteOnClose is removed to prevent premature deletion
+                self.region_selected.emit(region)
+                self.close()
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Escape:
+            self.cancelled.emit()
+            self.close()
+        elif e.key() in (Qt.Key_Return, Qt.Key_Enter):
+            save_ocr_region(None)
+            self.cancelled.emit()
+            self.close()
+
+
+# ─────────────────────────────────────────────────────────
+#  Main window
+# ─────────────────────────────────────────────────────────
+class GhostOverlay(QMainWindow):
+
+    def __init__(self):
+        super().__init__()
+        self._worker            = None
+        self._auto_worker       = None
+        self._voice_worker      = None
+        self._hwnd_done         = False
+        self._ctrl_pressed      = False
+        self._dragging          = False
+        self._active_provider   = ACTIVE_PROVIDER
+        self._chat_history      = []
+        self._chunk_buf         = ""
+        self._queued_text       = ""
+        self._hidden            = False
+        self._last_flush_pos    = 0   # incremental render position
+
+        # Session context + story bank (loaded once, editable via UI)
+        self._ctx     = load_session_context()
+        self._stories = load_stories()
+
+        # Last answer + question for follow-up chain
+        self._last_screen_text = ""
+        self._last_answer      = ""
+        self._last_q_type      = QT_CONCEPTUAL
+        self._last_source      = "manual"
+
+        # Voice conversation memory — persists across voice turns, cleared on mode toggle
+        # Each entry: {"role": "user"|"assistant", "content": str}
+        self._voice_memory: list = []
+        self._voice_memory_max  = 10   # keep last N turns (5 Q+A pairs)
+
+        # Trigger mode toggles
+        self._mode_auto   = AUTO_ENABLED
+        self._mode_hotkey = True
+        self._mode_edge   = True
+        self._mode_voice  = False
+        self._mode_ptt    = False
+        self._mode_clip   = False   # clipboard trigger
+        self._ptt_active  = False
+        self._ptt_worker  = None
+        self._ptt_transcript = ""
+        self._font_size      = 13
+        self._answer_length  = "Standard"
+        self._answer_max_tokens = 512
+        self._last_clip_text = ""
+        self._profiles       = load_profiles()
+        self._active_profile = list(self._profiles.keys())[0]
+
+        self._build_ui()
+        # Incremental streaming render timer (120ms interval)
+        self._flush_timer = QTimer(self)
+        self._flush_timer.timeout.connect(self._flush)
+        self._start_ctrl_monitor()
+        self._register_panic_hide()
+        if self._mode_auto:
+            self._start_auto_detect()
+
+    # ── UI ───────────────────────────────────────────────
+    def _build_ui(self):
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setWindowTitle(STEALTH_TITLE)
+
+        scr = QApplication.primaryScreen().geometry()
+        self.setGeometry(
+            scr.width() - OVERLAY_WIDTH - OVERLAY_X_OFF,
+            int(scr.height() * OVERLAY_Y_PCT),
+            OVERLAY_WIDTH,
+            int(scr.height() * OVERLAY_H_PCT),
+        )
+
+        c = QWidget(); c.setObjectName("c")
+        c.setStyleSheet("""
+            QWidget#c {
+                background: rgba(10,14,24,232);
+                border-radius: 14px;
+                border: 1px solid rgba(70,110,200,110);
+            }
+        """)
+        self.setCentralWidget(c)
+        lay = QVBoxLayout(c)
+        lay.setContentsMargins(11, 9, 11, 9)
+        lay.setSpacing(5)
+
+        # drag bar
+        self.drag_bar = QWidget()
+        self.drag_bar.setFixedHeight(20)
+        self.drag_bar.setStyleSheet(
+            "QWidget{background:rgba(28,38,68,200);border-radius:4px;}"
+        )
+        dl = QHBoxLayout(self.drag_bar)
+        dl.setContentsMargins(8, 0, 8, 0)
+        dl.addWidget(self._lbl(f"⠿ Drag  |  Ctrl = interact  |  {SNAP_KEY.upper()} = snap", "9px",
+                               "rgba(110,130,170,170)"))
+        lay.addWidget(self.drag_bar)
+
+        hdr = self._lbl("👻 GhostOverlay  •  AI Interview", "12px",
+                        "rgba(110,170,255,240)", bold=True)
+        hdr.setAlignment(Qt.AlignCenter)
+        lay.addWidget(hdr)
+
+        # GPU badge
+        _ocr_on_gpu = EASYOCR_AVAILABLE and GPU_AVAILABLE
+        gpu_color = "rgba(80,215,115,200)" if _ocr_on_gpu else "rgba(150,120,60,200)"
+        if EASYOCR_AVAILABLE:
+            gpu_text = "⚡ EasyOCR GPU" if _ocr_on_gpu else "🖥 EasyOCR CPU"
+        else:
+            gpu_text = "🖥 Tesseract OCR"
+        if GPU_AVAILABLE:
+            gpu_text += "  |  🎙 Whisper GPU"
+        self.gpu_lbl = self._lbl(gpu_text, "8px", gpu_color)
+        self.gpu_lbl.setAlignment(Qt.AlignCenter)
+        lay.addWidget(self.gpu_lbl)
+
+        # provider row
+        pr = QHBoxLayout()
+        pr.addWidget(self._lbl("Provider:", "9px"))
+        self.provider_combo = QComboBox()
+        self.provider_combo.addItems([
+            "Groq  (fast cloud)",
+            "OpenRouter  (27+ free)",
+            "Cerebras  (ultra-fast)",
+            "NVIDIA NIM  (free credits)",
+            "Gemini  (Google)",
+            "Mistral  (cloud)",
+            "Ollama  (local)",
+            "LM Studio  (local)",
+        ])
+        self.provider_combo.setCurrentIndex(
+            {"groq": 0, "openrouter": 1, "cerebras": 2, "nvidia": 3,
+             "gemini": 4, "mistral": 5, "ollama": 6, "lmstudio": 7}
+            .get(self._active_provider, 0)
+        )
+        self.provider_combo.setStyleSheet(self._combo_css())
+        self.provider_combo.currentIndexChanged.connect(self._on_provider)
+        pr.addWidget(self.provider_combo, stretch=1)
+        lay.addLayout(pr)
+
+        self.model_label = self._lbl(
+            f"Model: {GROQ_MODELS[0]}", "8px", "rgba(100,190,130,180)"
+        )
+        self.model_label.setAlignment(Qt.AlignCenter)
+        lay.addWidget(self.model_label)
+
+        # ── Profile selector ──────────────────────────────
+        prow = QHBoxLayout(); prow.setSpacing(4)
+        prow.addWidget(self._lbl("👤", "10px", "rgba(150,160,190,180)"))
+        self.profile_combo = QComboBox()
+        self.profile_combo.addItems(list(self._profiles.keys()))
+        self.profile_combo.setCurrentText(self._active_profile)
+        self.profile_combo.setStyleSheet(self._combo_css())
+        self.profile_combo.currentTextChanged.connect(self._on_profile)
+        prow.addWidget(self.profile_combo, stretch=1)
+        ocr_btn = QPushButton("🎯 OCR Region")
+        ocr_btn.setFixedHeight(22)
+        ocr_btn.setStyleSheet(self._btn_css("#1a2a3a", "#2a4a6a"))
+        ocr_btn.clicked.connect(self._pick_ocr_region)
+        prow.addWidget(ocr_btn)
+        lay.addLayout(prow)
+
+        # ── Trigger mode toggles ──────────────────────────
+        trow = QHBoxLayout(); trow.setSpacing(4)
+        trow.addWidget(self._lbl("Triggers:", "8px", "rgba(150,160,190,180)"))
+
+        self.btn_auto   = self._toggle_btn("👁 Auto",   self._mode_auto,   self._toggle_auto)
+        self.btn_hotkey = self._toggle_btn(f"⌨ {SNAP_KEY.upper()}", self._mode_hotkey, self._toggle_hotkey)
+        self.btn_edge   = self._toggle_btn("🖱 Click",  self._mode_edge,   self._toggle_edge)
+        self.btn_voice  = self._toggle_btn("🎙 Voice",  self._mode_voice,  self._toggle_voice)
+        self.btn_ptt    = self._toggle_btn(f"🔴 PTT ({PTT_KEY.upper()})", self._mode_ptt, self._toggle_ptt)
+        self.btn_clip   = self._toggle_btn("📋 Clip",  self._mode_clip,   self._toggle_clip)
+
+        trow.addWidget(self.btn_auto)
+        trow.addWidget(self.btn_hotkey)
+        trow.addWidget(self.btn_edge)
+        trow.addWidget(self.btn_voice)
+        trow.addWidget(self.btn_ptt)
+        trow.addWidget(self.btn_clip)
+        trow.addStretch()
+        lay.addLayout(trow)
+
+        self.auto_lbl = self._lbl("", "8px", "rgba(80,215,115,200)")
+        self.auto_lbl.setAlignment(Qt.AlignCenter)
+        lay.addWidget(self.auto_lbl)
+        self._refresh_mode_status()
+
+        # Live transcription display (shows what interviewer is saying in real-time)
+        self.transcript_lbl = QLabel()
+        self.transcript_lbl.setWordWrap(True)
+        self.transcript_lbl.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self.transcript_lbl.setStyleSheet("""
+            QLabel {
+                background: rgba(15,25,45,200);
+                color: rgba(150,200,255,230);
+                border: 1px solid rgba(60,100,180,120);
+                border-radius: 6px;
+                padding: 8px;
+                font-family: 'Segoe UI', sans-serif;
+                font-size: 10px;
+                min-height: 40px;
+                max-height: 80px;
+            }
+        """)
+        self.transcript_lbl.setVisible(False)  # Hidden until voice mode active
+        lay.addWidget(self.transcript_lbl)
+
+        # output
+        self.output = QTextEdit()
+        self.output.setReadOnly(True)
+        self.output.setLineWrapMode(QTextEdit.WidgetWidth)
+        self.output.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        self._font_size = 13  # default, adjustable via slider
+        self._apply_output_font()
+        self.output.viewport().installEventFilter(self)
+        self.output.insertHtml(
+            '<div style="text-align:center;color:#60A5FA;margin:18px;font-size:14px;">'
+            '✨ Watching screen — no interaction needed</div>'
+        )
+        lay.addWidget(self.output, stretch=1)
+
+        # buttons row 1
+        ar = QHBoxLayout(); ar.setSpacing(5)
+        self._add_btn(ar, "📸 Snap",    "#1E3A8A", "#2563EB", self._manual_snap)
+        self._add_btn(ar, "🗑 Clear",   "#1F2937", "#374151", self._clear)
+        self._add_btn(ar, "📜 History", "#451A03", "#78350F", self._show_history)
+        self._add_btn(ar, "🪪 Context", "#1a2a1a", "#2d4a2d", self._show_context_editor)
+        cb = QPushButton("✕"); cb.setFixedWidth(28)
+        cb.setStyleSheet(self._btn_css("#7F1D1D", "#991B1B"))
+        cb.clicked.connect(self.close)
+        ar.addWidget(cb)
+        lay.addLayout(ar)
+
+        # follow-up chain buttons (shown after an answer arrives)
+        fr = QHBoxLayout(); fr.setSpacing(4)
+        fr.addWidget(self._lbl("Follow-up:", "8px", "rgba(130,140,170,160)"))
+        self.btn_simpler  = self._add_followup_btn(fr, "🔽 Simpler",  self._followup_simpler)
+        self.btn_detail   = self._add_followup_btn(fr, "🔼 Detail",   self._followup_detail)
+        self.btn_angle    = self._add_followup_btn(fr, "↩ Rephrase",  self._followup_angle)
+        self.btn_hint     = self._add_followup_btn(fr, "💡 Hint",     self._followup_hint)
+        fr.addStretch()
+        lay.addLayout(fr)
+
+        # status + opacity + font size
+        br = QHBoxLayout()
+        self.status_lbl = self._lbl("Initialising…", "9px", "rgba(90,200,110,220)")
+        br.addWidget(self.status_lbl, stretch=1)
+
+        br.addWidget(self._lbl("A:", "8px", "rgba(150,160,190,160)"))
+        self.font_sl = QSlider(Qt.Horizontal)
+        self.font_sl.setMinimum(10); self.font_sl.setMaximum(22)
+        self.font_sl.setValue(self._font_size); self.font_sl.setFixedWidth(55)
+        self.font_sl.setStyleSheet("""
+            QSlider::groove:horizontal{background:rgba(40,50,80,130);height:3px;border-radius:2px;}
+            QSlider::handle:horizontal{background:rgba(160,200,120,200);width:11px;margin:-4px 0;border-radius:6px;}
+        """)
+        self.font_sl.valueChanged.connect(self._on_font_size)
+        br.addWidget(self.font_sl)
+
+        # Answer length control
+        self.length_combo = QComboBox()
+        self.length_combo.addItems(["Concise", "Standard", "Detailed", "Exhaustive"])
+        self.length_combo.setCurrentIndex(1)  # Standard default
+        self.length_combo.setFixedWidth(80)
+        self.length_combo.setStyleSheet(self._combo_css())
+        self.length_combo.currentIndexChanged.connect(self._on_answer_length)
+        br.addWidget(self.length_combo)
+
+        br.addWidget(self._lbl("👁:", "8px"))
+        self.op_sl = QSlider(Qt.Horizontal)
+        self.op_sl.setMinimum(20); self.op_sl.setMaximum(100)
+        self.op_sl.setValue(DEFAULT_OPACITY); self.op_sl.setFixedWidth(55)
+        self.op_sl.setStyleSheet("""
+            QSlider::groove:horizontal{background:rgba(40,50,80,130);height:3px;
+                border-radius:2px;}
+            QSlider::handle:horizontal{background:rgba(90,170,255,200);width:11px;
+                margin:-4px 0;border-radius:6px;}
+        """)
+        self.op_sl.valueChanged.connect(lambda v: self.setWindowOpacity(v / 100))
+        br.addWidget(self.op_sl)
+        lay.addLayout(br)
+
+        self.setWindowOpacity(DEFAULT_OPACITY / 100)
+
+
+
+    # ── Widget helpers ────────────────────────────────────
+    def _apply_output_font(self):
+        fs = self._font_size
+        self.output.setStyleSheet(f"""
+            QTextEdit {{
+                background: rgba(5,9,18,215);
+                color: rgba(215,230,255,240);
+                border: none; border-radius: 8px;
+                font-family: 'Cascadia Code','Consolas','Segoe UI',monospace;
+                font-size: {fs}px; padding: 12px; line-height: 1.7;
+            }}
+            QScrollBar:vertical {{
+                background: rgba(12,18,32,140); width:7px; border-radius:3px;
+            }}
+            QScrollBar::handle:vertical {{
+                background: rgba(70,120,210,170); border-radius:3px; min-height:18px;
+            }}
+            QScrollBar::handle:vertical:hover {{ background:rgba(90,150,255,210); }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height:0; }}
+        """)
+        self.output.setFont(QFont("Segoe UI", fs))
+
+    def _on_font_size(self, v: int):
+        self._font_size = v
+        self._apply_output_font()
+    def _lbl(self, text, size="10px", color="rgba(200,210,240,200)", bold=False):
+        l = QLabel(text)
+        fw = "bold" if bold else "normal"
+        l.setStyleSheet(f"color:{color};font-size:{size};font-weight:{fw};")
+        return l
+
+    def _toggle_btn(self, label: str, active: bool, slot) -> QPushButton:
+        """Small two-state toggle button."""
+        b = QPushButton(label)
+        b.setCheckable(True)
+        b.setChecked(active)
+        b.setFixedHeight(22)
+        b.clicked.connect(slot)
+        self._apply_toggle_style(b, active)
+        return b
+
+    def _apply_toggle_style(self, btn: QPushButton, active: bool):
+        if active:
+            btn.setStyleSheet(
+                "QPushButton{background:rgba(30,80,40,220);color:rgba(100,240,130,240);"
+                "border:1px solid rgba(60,180,80,160);border-radius:4px;"
+                "padding:2px 7px;font-size:9px;font-weight:bold;}"
+                "QPushButton:hover{background:rgba(40,110,55,230);}"
+            )
+        else:
+            btn.setStyleSheet(
+                "QPushButton{background:rgba(40,40,50,180);color:rgba(120,130,150,200);"
+                "border:1px solid rgba(70,75,90,120);border-radius:4px;"
+                "padding:2px 7px;font-size:9px;}"
+                "QPushButton:hover{background:rgba(55,55,70,200);}"
+            )
+
+    # ── Profile ───────────────────────────────────────────
+    def _on_profile(self, name: str):
+        self._active_profile = name
+        p = self._profiles.get(name, {})
+        self._set_status(f"Profile: {name}")
+        print(f"[PROFILE] Switched to: {name} — {p.get('focus','')[:50]}")
+
+    # ── OCR Region picker ─────────────────────────────────
+    def _pick_ocr_region(self):
+        """Show a full-screen transparent overlay for the user to drag a region."""
+        self.hide()
+        QTimer.singleShot(200, self._show_region_picker)
+
+    def _show_region_picker(self):
+        self._region_picker = _OCRRegionPicker()
+        self._region_picker.region_selected.connect(self._on_region_selected)
+        self._region_picker.cancelled.connect(self._on_region_cancelled)
+        self._region_picker.show()
+        self._region_picker.raise_()
+        self._region_picker.activateWindow()
+
+    def _on_region_selected(self, region: dict):
+        save_ocr_region(region)
+        self.show()
+        self._set_status(
+            f"🎯 OCR region: {region['width']}×{region['height']} "
+            f"@ ({region['left']},{region['top']})"
+        )
+
+    def _on_region_cancelled(self):
+        self.show()
+        self._set_status("🎯 OCR region: full screen")
+    def _toggle_auto(self):
+        self._mode_auto = not self._mode_auto
+        self._apply_toggle_style(self.btn_auto, self._mode_auto)
+        if self._mode_auto:
+            if self._auto_worker is None or not self._auto_worker.isRunning():
+                self._start_auto_detect()
+        else:
+            if self._auto_worker:
+                self._auto_worker.stop()
+                self._auto_worker = None
+        self._refresh_mode_status()
+
+    def _toggle_hotkey(self):
+        self._mode_hotkey = not self._mode_hotkey
+        self._apply_toggle_style(self.btn_hotkey, self._mode_hotkey)
+        if self._mode_hotkey:
+            self._register_hotkeys()
+        else:
+            try:
+                keyboard.remove_hotkey(SNAP_KEY)
+            except Exception:
+                pass
+        self._refresh_mode_status()
+
+    def _toggle_edge(self):
+        self._mode_edge = not self._mode_edge
+        self._apply_toggle_style(self.btn_edge, self._mode_edge)
+        if self._mode_edge:
+            self._setup_mouse_hook()
+        else:
+            try:
+                if self._mouse_hook:
+                    mouse.unhook(self._mouse_hook)
+                    self._mouse_hook = None
+            except Exception:
+                pass
+        self._refresh_mode_status()
+
+    def _toggle_voice(self):
+        self._mode_voice = not self._mode_voice
+        self._apply_toggle_style(self.btn_voice, self._mode_voice)
+        if self._mode_voice:
+            self._start_voice()
+        else:
+            if self._voice_worker:
+                self._voice_worker.stop()
+                self._voice_worker = None
+            self.transcript_lbl.setVisible(False)
+            self.transcript_lbl.setText("")
+            # Clear voice memory when session ends
+            self._voice_memory.clear()
+            print("[VOICE] Memory cleared")
+        self._refresh_mode_status()
+
+    def _refresh_mode_status(self):
+        parts = []
+        if self._mode_auto:   parts.append("👁 Auto")
+        if self._mode_hotkey: parts.append(f"⌨ {SNAP_KEY.upper()}")
+        if self._mode_edge:   parts.append("🖱 Click")
+        if self._mode_voice:  parts.append("🎙 Voice")
+        if self._mode_ptt:    parts.append(f"🔴 PTT {PTT_KEY.upper()}")
+        if self._mode_clip:   parts.append("📋 Clip")
+        if parts:
+            self.auto_lbl.setText("Active: " + "  •  ".join(parts))
+            self.auto_lbl.setStyleSheet("color:rgba(80,215,115,200);font-size:8px;")
+        else:
+            self.auto_lbl.setText("⚠ All triggers OFF")
+            self.auto_lbl.setStyleSheet("color:rgba(240,100,80,200);font-size:8px;")
+
+    def _btn_css(self, bg, hov):
+        return (f"QPushButton{{background:{bg};color:rgba(225,230,255,225);"
+                f"border:1px solid rgba(180,200,255,50);border-radius:5px;"
+                f"padding:5px 8px;font-size:10px;font-weight:bold;}}"
+                f"QPushButton:hover{{background:{hov};}}")
+
+    def _add_btn(self, layout, label, bg, hov, slot):
+        b = QPushButton(label)
+        b.setStyleSheet(self._btn_css(bg, hov))
+        b.clicked.connect(slot)
+        layout.addWidget(b)
+
+    def _add_followup_btn(self, layout, label: str, slot) -> QPushButton:
+        b = QPushButton(label)
+        b.setFixedHeight(20)
+        b.setStyleSheet(
+            "QPushButton{background:rgba(25,35,60,180);color:rgba(160,180,230,200);"
+            "border:1px solid rgba(60,80,150,100);border-radius:3px;"
+            "padding:1px 6px;font-size:8px;}"
+            "QPushButton:hover{background:rgba(40,60,110,220);color:rgba(200,220,255,240);}"
+        )
+        b.clicked.connect(slot)
+        layout.addWidget(b)
+        return b
+
+    # ── Follow-up chain ───────────────────────────────────
+    def _followup(self, modifier: str):
+        if not self._last_screen_text:
+            self._set_status("No previous question"); return
+        profile = self._profiles.get(self._active_profile, DEFAULT_PROFILES["General AI"])
+        system  = get_system_prompt(self._last_q_type, profile)
+        prompt = (f"Original question:\n{self._last_screen_text[:2000]}\n\n"
+                  f"Previous answer:\n{self._last_answer[:1200]}\n\n"
+                  f"{modifier}")
+        self._run_ai_query(prompt, system, "follow-up")
+
+    def _followup_simpler(self):
+        self._followup("Now give a simpler version of the answer. Use plain language, no jargon.")
+
+    def _followup_detail(self):
+        self._followup("Now give a more detailed, in-depth version of the answer with examples.")
+
+    def _followup_angle(self):
+        self._followup("Rephrase the answer from a completely different angle or perspective.")
+
+    def _followup_hint(self):
+        self._followup("Give just ONE key hint or insight that would help someone think through this themselves.")
+
+    # ── Context editor ────────────────────────────────────
+    def _show_context_editor(self):
+        from PyQt5.QtWidgets import QDialog, QFormLayout, QLineEdit, QTextEdit as QTE, QDialogButtonBox
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Session Context")
+        dlg.setMinimumWidth(420)
+        dlg.setStyleSheet("background:#0d1117;color:#c9d1d9;")
+        form = QFormLayout(dlg)
+
+        fields = {}
+        for key, label, multi in [
+            ("name",    "Your name",     False),
+            ("company", "Company",       False),
+            ("role",    "Role / Level",  False),
+            ("resume",  "Resume (paste key points)", True),
+            ("jd",      "Job Description (paste)", True),
+            ("notes",   "Custom notes",  True),
+        ]:
+            if multi:
+                w = QTE(); w.setFixedHeight(60)
+                w.setPlainText(self._ctx.get(key, ""))
+                w.setStyleSheet("background:#161b22;color:#c9d1d9;border:1px solid #30363d;")
+            else:
+                w = QLineEdit(self._ctx.get(key, ""))
+                w.setStyleSheet("background:#161b22;color:#c9d1d9;border:1px solid #30363d;padding:3px;")
+            lbl = QLabel(label); lbl.setStyleSheet("color:#8b949e;font-size:9px;")
+            form.addRow(lbl, w)
+            fields[key] = w
+
+        bb = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        bb.setStyleSheet("color:#c9d1d9;")
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        form.addRow(bb)
+
+        if dlg.exec_() == QDialog.Accepted:
+            for key, w in fields.items():
+                val = w.toPlainText() if hasattr(w, "toPlainText") else w.text()
+                self._ctx[key] = val.strip()
+            save_session_context(self._ctx)
+            self._set_status("✓ Context saved")
+
+    # ── Voice ─────────────────────────────────────────────
+    def _start_voice(self):
+        device_idx = VOICE_DEVICE_INDEX if VOICE_DEVICE_INDEX >= 0 else None
+        self._voice_worker = VoiceWorker(
+            api_key=ASSEMBLYAI_API_KEY,
+            device_index=device_idx,
+            language=VOICE_LANGUAGE,
+            ptt_mode=False,
+        )
+        self._voice_worker.transcript_ready.connect(self._on_voice_transcript)
+        self._voice_worker.status_update.connect(self.auto_lbl.setText)
+        self._voice_worker.partial_transcript.connect(self._on_partial_transcript)
+        self._voice_worker.start()
+        self.transcript_lbl.setVisible(True)  # Show live transcription box
+        print("[UI] Voice worker started, transcript label visible")
+
+    def _on_partial_transcript(self, text: str):
+        """Display live transcription as interviewer speaks"""
+        print(f"[UI] Partial transcript received: {text[:50]}...")
+        self.transcript_lbl.setText(f"🎙 {text}")
+        self.transcript_lbl.setVisible(True)
+
+    def _on_voice_transcript(self, text: str):
+        print(f"[UI] Final transcript received: {text}")
+        if not self._mode_voice:
+            print("[UI] Voice mode is OFF, ignoring transcript")
+            return
+        self.transcript_lbl.setText(f"✓ {text}")
+        if self._worker and self._worker.isRunning():
+            print("[UI] Worker busy, queuing transcript")
+            self._queued_text = text; return
+        print("[UI] Starting query with transcript")
+        self._start_query(text, "voice")
+
+    # ── Push-to-Talk ──────────────────────────────────────
+    def _toggle_ptt(self):
+        self._mode_ptt = not self._mode_ptt
+        self._apply_toggle_style(self.btn_ptt, self._mode_ptt)
+        if self._mode_ptt:
+            self._register_ptt_hotkey()
+            # Pre-connect the PTT worker so key press has zero lag
+            self._start_ptt_worker()
+        else:
+            self._unregister_ptt_hotkey()
+            if self._ptt_worker:
+                self._ptt_worker.stop()
+                self._ptt_worker = None
+            self.transcript_lbl.setVisible(False)
+            self.transcript_lbl.setText("")
+            # Clear voice memory when PTT session ends
+            self._voice_memory.clear()
+            print("[PTT] Memory cleared")
+        self._refresh_mode_status()
+
+    def _start_ptt_worker(self):
+        """Pre-connect AssemblyAI so PTT key press has no connection lag."""
+        device_idx = VOICE_DEVICE_INDEX if VOICE_DEVICE_INDEX >= 0 else None
+        self._ptt_worker = VoiceWorker(
+            api_key=ASSEMBLYAI_API_KEY,
+            device_index=device_idx,
+            language=VOICE_LANGUAGE,
+            ptt_mode=True,
+        )
+        self._ptt_worker.partial_transcript.connect(self._on_ptt_partial)
+        self._ptt_worker.transcript_ready.connect(self._on_ptt_final)
+        self._ptt_worker.status_update.connect(self.auto_lbl.setText)
+        self._ptt_worker.start()
+        self.transcript_lbl.setVisible(True)
+        self.transcript_lbl.setText(f"🔴 PTT ready — hold {PTT_KEY.upper()} to record")
+        print(f"[PTT] Worker pre-connected")
+
+    def _register_ptt_hotkey(self):
+        try:
+            keyboard.on_press_key(PTT_KEY,   lambda _: QTimer.singleShot(0, self._ptt_press),   suppress=False)
+            keyboard.on_release_key(PTT_KEY, lambda _: QTimer.singleShot(0, self._ptt_release), suppress=False)
+            print(f"[PTT] Registered: hold {PTT_KEY.upper()} to record, release to query")
+        except Exception as exc:
+            print(f"[PTT] Register failed: {exc}")
+
+    def _unregister_ptt_hotkey(self):
+        try:
+            keyboard.unhook_key(PTT_KEY)
+        except Exception:
+            pass
+
+    def _ptt_press(self):
+        """Key held — tell the already-connected worker to start sending audio."""
+        if not self._mode_ptt or self._ptt_active:
+            return
+        # Restart worker if it died
+        if not self._ptt_worker or not self._ptt_worker.isRunning():
+            self._start_ptt_worker()
+        self._ptt_active = True
+        self._ptt_transcript = ""
+        self._ptt_worker.ptt_start()
+        self.transcript_lbl.setStyleSheet("""
+            QLabel {
+                background: rgba(40,10,10,210);
+                color: rgba(255,180,180,240);
+                border: 1px solid rgba(220,60,60,200);
+                border-radius: 6px; padding: 8px;
+                font-family: 'Segoe UI', sans-serif; font-size: 10px;
+                min-height: 40px; max-height: 80px;
+            }
+        """)
+        self.transcript_lbl.setText(f"🔴 Recording… ({PTT_KEY.upper()})")
+        print("[PTT] Recording started")
+
+    def _ptt_release(self):
+        """Key released — send Terminate, LLM fires when full transcript arrives."""
+        if not self._ptt_active:
+            return
+        self._ptt_active = False
+        if self._ptt_worker:
+            self._ptt_worker.ptt_stop()   # sends Terminate → AssemblyAI flushes all turns
+        self.transcript_lbl.setStyleSheet("""
+            QLabel {
+                background: rgba(15,25,45,200);
+                color: rgba(150,200,255,230);
+                border: 1px solid rgba(60,100,180,120);
+                border-radius: 6px; padding: 8px;
+                font-family: 'Segoe UI', sans-serif; font-size: 10px;
+                min-height: 40px; max-height: 80px;
+            }
+        """)
+        self.transcript_lbl.setText("⏳ Finalising transcript…")
+        print("[PTT] Key released — collecting full transcript")
+
+    def _on_ptt_partial(self, text: str):
+        """Show live transcription while key is held — may be partial or final turn."""
+        if text.startswith("✓ "):
+            # Full accumulated text arrived — show it clearly
+            self.transcript_lbl.setText(text)
+        elif self._ptt_active:
+            self.transcript_lbl.setText(f"🔴 {text}")
+
+    def _on_ptt_final(self, text: str):
+        """Full accumulated transcript from entire PTT hold — fire LLM."""
+        if not text:
+            return
+        self._ptt_transcript = text
+        self.transcript_lbl.setText(f"✓ {text[:120]}{'…' if len(text) > 120 else ''}")
+        print(f"[PTT] Sending to LLM ({len(text)} chars): {text[:80]}…")
+        if self._worker and self._worker.isRunning():
+            self._queued_text = text
+        else:
+            self._start_query(text, "voice")
+
+    # ── Clipboard trigger ─────────────────────────────────
+    def _toggle_clip(self):
+        self._mode_clip = not self._mode_clip
+        self._apply_toggle_style(self.btn_clip, self._mode_clip)
+        if self._mode_clip:
+            self._start_clip_watcher()
+        else:
+            self._clip_running = False
+        self._refresh_mode_status()
+
+    def _start_clip_watcher(self):
+        """Poll clipboard every 200ms in a daemon thread."""
+        self._clip_running = True
+        self._last_clip_text = ""
+        try:
+            import pyperclip as _pyperclip
+        except ImportError:
+            self._set_status("📋 Install pyperclip: pip install pyperclip")
+            self._mode_clip = False
+            self._apply_toggle_style(self.btn_clip, False)
+            return
+
+        def _watch():
+            import pyperclip as _pc
+            while self._clip_running and self._mode_clip:
+                try:
+                    text = _pc.paste()
+                    if (text and len(text) >= 40
+                            and text != self._last_clip_text
+                            and text != self._last_screen_text):
+                        sim = difflib.SequenceMatcher(
+                            None, text, self._last_screen_text
+                        ).ratio()
+                        if sim < 0.70:
+                            self._last_clip_text = text
+                            QTimer.singleShot(0, lambda t=text: self._on_clip_text(t))
+                except Exception:
+                    pass
+                time.sleep(0.2)
+
+        t = threading.Thread(target=_watch, daemon=True)
+        t.start()
+
+    def _on_clip_text(self, text: str):
+        if not self._mode_clip:
+            return
+        self._set_status("📋 Clipboard trigger!")
+        if self._worker and self._worker.isRunning():
+            self._queued_text = text
+        else:
+            self._start_query(text, "manual")
+
+    # ── Answer length control ─────────────────────────────
+    def _on_answer_length(self, idx: int):
+        labels   = ["Concise", "Standard", "Detailed", "Exhaustive"]
+        tokens   = [256, 512, 1024, 2048]
+        self._answer_length      = labels[idx]
+        self._answer_max_tokens  = tokens[idx]
+        self._set_status(f"Answer length: {labels[idx]}")
+
+    # ── Panic hide ────────────────────────────────────────
+    def _register_panic_hide(self):
+        try:
+            keyboard.add_hotkey("ctrl+shift+h", self._toggle_panic_hide, suppress=False)
+            print("[HOTKEY] Panic hide: Ctrl+Shift+H")
+        except Exception as exc:
+            print(f"[HOTKEY] Panic hide failed: {exc}")
+        try:
+            # Ctrl+Space = scroll down one page, Ctrl+Shift+Space = scroll up
+            keyboard.add_hotkey("ctrl+down", lambda: QTimer.singleShot(0, self._scroll_down), suppress=False)
+            keyboard.add_hotkey("ctrl+up",   lambda: QTimer.singleShot(0, self._scroll_up),   suppress=False)
+            print("[HOTKEY] Scroll: Ctrl+Down (down)  Ctrl+Up (up)")
+        except Exception as exc:
+            print(f"[HOTKEY] Scroll hotkey failed: {exc}")
+
+    def _scroll_down(self):
+        """Scroll down by one line (pixel-precise)."""
+        sb = self.output.verticalScrollBar()
+        # Get the font metrics to calculate line height
+        fm = self.output.fontMetrics()
+        line_height = fm.lineSpacing()
+        sb.setValue(sb.value() + line_height)
+
+    def _scroll_up(self):
+        """Scroll up by one line (pixel-precise)."""
+        sb = self.output.verticalScrollBar()
+        # Get the font metrics to calculate line height
+        fm = self.output.fontMetrics()
+        line_height = fm.lineSpacing()
+        sb.setValue(sb.value() - line_height)
+    def _toggle_panic_hide(self):
+        QTimer.singleShot(0, self._do_panic_hide)
+
+    def _do_panic_hide(self):
+        self._hidden = not self._hidden
+        if self._hidden:
+            self.hide()
+            if self._auto_worker: self._auto_worker.stop()
+        else:
+            self.show()
+            if self._mode_auto and (self._auto_worker is None or not self._auto_worker.isRunning()):
+                self._start_auto_detect()
+
+    def _combo_css(self):
+        return """
+            QComboBox{background:rgba(20,30,55,200);color:rgba(195,210,255,220);
+                border:1px solid rgba(70,100,190,100);border-radius:4px;
+                padding:2px 7px;font-size:9px;}
+            QComboBox::drop-down{border:none;}
+            QComboBox QAbstractItemView{background:rgba(12,18,38,240);
+                color:rgba(195,210,255,220);
+                selection-background-color:rgba(50,90,190,200);}
+        """
+
+    # ── Events ───────────────────────────────────────────
+    def eventFilter(self, obj, event):
+        if obj == self.output.viewport() and event.type() == event.Wheel:
+            sb = self.output.verticalScrollBar()
+            sb.setValue(sb.value() - event.angleDelta().y() // 3)
+            return True
+        return super().eventFilter(obj, event)
+
+    def nativeEvent(self, eventType, message):
+        if eventType == b"windows_generic_MSG":
+            msg = ctypes.wintypes.MSG.from_address(int(message))
+            if msg.message == WM_MOUSEWHEEL:
+                d  = ctypes.c_short(msg.wParam >> 16).value
+                sb = self.output.verticalScrollBar()
+                sb.setValue(sb.value() - d // 3)
+                return True, 0
+        return super().nativeEvent(eventType, message)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._hwnd_done:
+            apply_stealth(int(self.winId()), click_through=True)
+            self._hwnd_done = True
+
+    # ── Ctrl monitor ─────────────────────────────────────
+    def _start_ctrl_monitor(self):
+        self._ctrl_tmr = QTimer(self)
+        self._ctrl_tmr.timeout.connect(self._check_ctrl)
+        self._ctrl_tmr.start(50)
+        self._register_hotkeys()
+        # Edge / click trigger state
+        scr = QApplication.primaryScreen().geometry()
+        self._screen_w        = scr.width()
+        self._edge_triggered  = False   # debounce: ignore until mouse moves away
+        self._mouse_hook      = None
+        self._setup_mouse_hook()
+
+    def _setup_mouse_hook(self):
+        """Hook global mouse clicks. Fires snap when click is in right half of screen."""
+        try:
+            if self._mouse_hook:
+                mouse.unhook(self._mouse_hook)
+            self._mouse_hook = mouse.on_click(self._on_mouse_click)
+        except Exception as exc:
+            print(f"[MOUSE] Hook failed: {exc}")
+
+    def _on_mouse_click(self):
+        """Called from mouse hook thread on any left click."""
+        if not self._mode_edge:
+            return
+        try:
+            x = mouse.get_position()[0]
+        except Exception:
+            return
+        # Trigger only if click is in the right half of the screen
+        if x >= self._screen_w // 2:
+            QTimer.singleShot(0, self._edge_snap)
+
+    def _edge_snap(self):
+        """Qt-thread safe: fire snap from right-side click."""
+        self._set_status("🖱 Right-click trigger!")
+        self._manual_snap()
+
+    def _register_hotkeys(self):
+        """Register global hotkeys. Called once on startup."""
+        try:
+            keyboard.add_hotkey(SNAP_KEY, self._hotkey_snap, suppress=False)
+            print(f"[HOTKEY] Snap key: {SNAP_KEY!r}")
+        except Exception as exc:
+            print(f"[HOTKEY] Failed to register {SNAP_KEY!r}: {exc}")
+
+    def _hotkey_snap(self):
+        """Called from keyboard thread — must bounce to Qt main thread."""
+        if self._mode_hotkey:
+            QTimer.singleShot(0, self._manual_snap)
+
+    def _check_ctrl(self):
+        p = (keyboard.is_pressed("ctrl") or keyboard.is_pressed("left ctrl")
+             or keyboard.is_pressed("right ctrl"))
+        if p != self._ctrl_pressed:
+            self._ctrl_pressed = p
+            apply_stealth(int(self.winId()), click_through=not p)
+            self._set_status("Interactive — Ctrl held" if p else "Click-through")
+
+    # ── Provider ─────────────────────────────────────────
+    def _on_provider(self, idx: int):
+        self._active_provider = [
+            "groq", "openrouter", "cerebras", "nvidia",
+            "gemini", "mistral", "ollama", "lmstudio"
+        ][idx]
+        self._set_status(f"Provider -> {self._active_provider}")
+
+    # ── Auto-detect ──────────────────────────────────────
+    def _start_auto_detect(self):
+        self._auto_worker = AutoDetectWorker()
+        self._auto_worker.question_changed.connect(self._on_auto_detect)
+        self._auto_worker.status_update.connect(self.auto_lbl.setText)
+        self._auto_worker.start()
+
+    def _on_auto_detect(self, text: str):
+        if not self._mode_auto:
+            return
+        if self._worker and self._worker.isRunning():
+            self._queued_text = text
+            self.auto_lbl.setText("👁 Queued — waiting for AI…")
+            return
+        self._queued_text = ""
+        self._start_query(text, "auto")
+
+    # ── Manual snap ──────────────────────────────────────
+    def _manual_snap(self):
+        if self._worker and self._worker.isRunning():
+            self._set_status("Running — please wait…"); return
+        self._set_status("Capturing…")
+        QApplication.processEvents()
+        try:
+            # Run OCR in thread pool to keep UI responsive
+            future = _ocr_pool.submit(capture_screen_text)
+            text   = future.result(timeout=30)
+        except Exception as exc:
+            self._err(f"Capture: {exc}"); return
+        if not text:
+            if TEST_MODE:
+                text = "Write a Python function to find two sum in an array."
+            else:
+                self._err("No text detected."); return
+        if self._auto_worker:
+            self._auto_worker.reset_baseline(text)
+        self._start_query(text, "manual")
+
+    # ── Start AI query ────────────────────────────────────
+    def _start_query(self, screen_text: str, source: str):
+        q_type, confidence = classify_question(screen_text)
+        profile = self._profiles.get(self._active_profile, DEFAULT_PROFILES["General AI"])
+        system  = get_system_prompt(q_type, profile)
+        prompt  = _build_prompt(q_type, screen_text, self._ctx, self._stories, profile, source)
+
+        # Inject answer length instruction into system prompt
+        length_prefixes = {
+            "Concise":     "Answer in 50 words or less. Be extremely brief.",
+            "Standard":    "Answer concisely but completely.",
+            "Detailed":    "Answer comprehensively with examples and explanation.",
+            "Exhaustive":  "Answer exhaustively — cover all angles, edge cases, and examples.",
+        }
+        length_prefix = length_prefixes.get(self._answer_length, "")
+        if length_prefix:
+            system = f"{length_prefix}\n\n{system}"
+
+        self._last_screen_text = screen_text
+        self._last_q_type      = q_type
+        self._last_source      = source
+
+        # For voice queries, append the question to memory before sending
+        if source == "voice":
+            self._voice_memory.append({"role": "user", "content": screen_text})
+            # Trim to max turns
+            if len(self._voice_memory) > self._voice_memory_max:
+                self._voice_memory = self._voice_memory[-self._voice_memory_max:]
+
+        self.output.clear()
+        self._chunk_buf = ""
+        ts  = datetime.datetime.now().strftime("%H:%M:%S")
+        ico = {"manual": "📸", "voice": "🎙", "auto": "🔄"}.get(source, "🔄")
+
+        self.output.insertHtml(
+            f'<div style="color:#6B7280;font-size:9px;margin:3px 0;">'
+            f'{ico} {source} — {ts} — {len(screen_text)} chars'
+            f' — confidence: {confidence:.0%}</div>'
+        )
+        badge_colors = {
+            QT_MCQ:         ("#1e3a5f", "#60A5FA"),
+            QT_CODING:      ("#1a3a1a", "#4ADE80"),
+            QT_MATH:        ("#3a2a00", "#FBBF24"),
+            QT_TRUEFALSE:   ("#2a1a3a", "#C084FC"),
+            QT_BEHAVIOURAL: ("#2a1a2a", "#F0ABFC"),
+            QT_TRADEOFF:    ("#2a2a1a", "#FDE68A"),
+            QT_PROCESS:     ("#1a2a2a", "#6EE7B7"),
+            QT_CONCEPTUAL:  ("#1a2a3a", "#7DD3FC"),
+            QT_HR:          ("#2a1a1a", "#FCA5A5"),
+        }
+        bg, fg = badge_colors.get(q_type, ("#1a2a3a", "#7DD3FC"))
+        self.output.insertHtml(
+            f'<div style="background:{bg};color:{fg};font-weight:bold;'
+            f'font-size:10px;padding:3px 8px;border-radius:4px;margin:3px 0;">'
+            f'{QT_ICONS[q_type]}</div>'
+        )
+        self.output.insertHtml(
+            '<div style="color:#60A5FA;font-weight:bold;font-size:12px;margin:4px 0;">🤖 AI</div>'
+        )
+        self._run_ai_query(prompt, system, source)
+
+    def _run_ai_query(self, prompt: str, system: str, source: str):
+        """Shared AI dispatch — used by _start_query and follow-up chain."""
+        # Voice queries carry conversation history so the LLM remembers prior turns.
+        # For voice follow-ups, exclude the last entry (current question already appended).
+        # For non-voice, no history — each OCR snap is independent.
+        if source == "voice":
+            # History = everything except the last user turn (which is the current prompt)
+            history = self._voice_memory[:-1] if self._voice_memory else []
+        else:
+            history = []
+
+        self._worker = AIWorker(
+            prompt, system, self._active_provider,
+            max_tokens=self._answer_max_tokens,
+            conversation_history=history,
+        )
+        self._worker.chunk_received.connect(self._on_chunk)
+        self._worker.finished.connect(self._on_done)
+        self._worker.error.connect(self._on_ai_error)
+        self._worker.provider_info.connect(self._on_prov_info)
+        if self._auto_worker:
+            self._worker.finished.connect(lambda: self._auto_worker.set_busy(False))
+            self._auto_worker.set_busy(True)
+        self._last_flush_pos = 0
+        # No incremental flush timer needed — render happens at _on_done
+        self._worker.start()
+
+    def _on_prov_info(self, info: str):
+        self.model_label.setText(f"Model: {info}")
+        mem = len(self._voice_memory)
+        mem_str = f"  🧠 {mem // 2} turns" if mem > 0 else ""
+        self._set_status(f"Querying {info}…{mem_str}")
+
+    # ── Streaming ────────────────────────────────────────
+    def _on_chunk(self, text: str):
+        self._chunk_buf += text
+        preview = self._chunk_buf.replace("\n", " ")[:60]
+        self._set_status(f"✍ {preview}…")
+
+    def _flush(self):
+        """
+        Hold all rendering until _on_done — prevents code blocks from being
+        split across incremental flush boundaries and rendered as plain text.
+        The status bar shows live typing progress instead.
+        """
+        pass  # intentional no-op — full render at _on_done via _render_response()
+
+    def _render_response(self):
+        """Render any remaining buffered content at completion."""
+        self._flush_timer.stop()
+        remaining = self._chunk_buf[self._last_flush_pos:]
+        if remaining:
+            cur = self.output.textCursor()
+            cur.movePosition(cur.End)
+            cur.insertHtml(self._fmt(remaining))
+            self.output.setTextCursor(cur)
+            self.output.ensureCursorVisible()
+        self._chunk_buf = ""
+        self._last_flush_pos = 0
+
+    def _fmt(self, text: str) -> str:
+        """
+        Render LLM markdown output as styled HTML for QTextEdit.
+        Handles: ```code blocks```, **bold**, `inline code`,
+                 ## headers, bullet lists, numbered lists, STAR labels.
+
+        Code blocks are only rendered when BOTH opening and closing fences
+        are present in the text — prevents broken partial renders during streaming.
+        """
+        fs  = self._font_size
+        fsm = max(fs - 1, 9)
+        parts = []
+        lines = text.split("\n")
+        i = 0
+
+        while i < len(lines):
+            raw = lines[i]
+            s   = raw.strip()
+
+            # ── Fenced code block ─────────────────────────
+            if s.startswith("```"):
+                # Only render if the closing fence exists further in the text
+                closing_idx = None
+                for j in range(i + 1, len(lines)):
+                    if lines[j].strip().startswith("```"):
+                        closing_idx = j
+                        break
+
+                if closing_idx is None:
+                    # Closing fence not yet received — emit as plain text and stop
+                    # (remaining lines will be re-rendered when more chunks arrive)
+                    parts.append(self._normal_line(
+                        s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"), fs
+                    ))
+                    i += 1
+                    continue
+
+                lang = s[3:].strip() or "code"
+                code_lines = lines[i + 1 : closing_idx]
+
+                def _escape_code_line(line: str) -> str:
+                    # Escape HTML entities first, then preserve whitespace
+                    line = line.replace("&", "&amp;")
+                    line = line.replace("<", "&lt;")
+                    line = line.replace(">", "&gt;")
+                    # Preserve tabs (expand to 4 spaces worth of &nbsp;)
+                    line = line.replace("\t", "&nbsp;&nbsp;&nbsp;&nbsp;")
+                    # Preserve leading spaces (critical for indentation)
+                    stripped = line.lstrip(" ")
+                    n_spaces = len(line) - len(stripped)
+                    line = "&nbsp;" * n_spaces + stripped.replace(" ", "&nbsp;")
+                    return line
+
+                code_html = "<br>".join(_escape_code_line(l) for l in code_lines)
+
+                parts.append(
+                    f'<div style="background:rgba(10,16,36,0.97);'
+                    f'border:1px solid rgba(59,130,246,0.4);'
+                    f'border-left:3px solid #3B82F6;'
+                    f'border-radius:6px;padding:10px 14px;margin:8px 0;'
+                    f'font-family:Consolas,"Cascadia Code","Courier New",monospace;'
+                    f'font-size:{fs}px;color:#A5F3FC;'
+                    f'white-space:pre;line-height:1.6;">'
+                    f'<div style="color:rgba(100,140,200,0.6);font-size:{fsm}px;'
+                    f'margin-bottom:6px;font-family:Segoe UI,sans-serif;">{lang}</div>'
+                    f'{code_html}</div>'
+                )
+                i = closing_idx + 1
+                continue
+
+            # ── Empty line ────────────────────────────────
+            if not s:
+                parts.append('<div style="height:5px;"></div>')
+                i += 1
+                continue
+
+            # ── Escape HTML in normal lines ───────────────
+            s_esc = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+            # ── ## Heading ────────────────────────────────
+            if s.startswith("## "):
+                heading = self._inline(s_esc[3:], fs + 1)
+                parts.append(
+                    f'<div style="color:#93C5FD;font-weight:bold;'
+                    f'font-size:{fs+1}px;margin:8px 0 3px;'
+                    f'border-bottom:1px solid rgba(59,130,246,0.3);'
+                    f'padding-bottom:2px;">{heading}</div>'
+                )
+
+            # ── ### Sub-heading ───────────────────────────
+            elif s.startswith("### "):
+                heading = self._inline(s_esc[4:], fs)
+                parts.append(
+                    f'<div style="color:#7DD3FC;font-weight:bold;'
+                    f'font-size:{fs}px;margin:6px 0 2px;">{heading}</div>'
+                )
+
+            # ── STAR labels ───────────────────────────────
+            elif _re.match(r'\*\*(Situation|Task|Action|Result|Why|Why not|Answer|Reason|Approach|Recommendation|Key Point):', s_esc):
+                label_colors = {
+                    "Situation": "#FCD34D", "Task": "#86EFAC",
+                    "Action": "#67E8F9",    "Result": "#A78BFA",
+                    "Answer": "#4ADE80",    "Why": "#FCA5A5",
+                    "Why not": "#FDA4AF",   "Reason": "#FCA5A5",
+                    "Approach": "#93C5FD",  "Recommendation": "#F9A8D4",
+                    "Key Point": "#FDE68A",
+                }
+                m = _re.match(r'\*\*([^:]+):\*\*\s*(.*)', s_esc)
+                if m:
+                    label, rest = m.group(1), m.group(2)
+                    color = label_colors.get(label, "#E2E8F0")
+                    parts.append(
+                        f'<div style="margin:5px 0 2px;">'
+                        f'<span style="color:{color};font-weight:bold;font-size:{fs}px;">'
+                        f'{label}:</span> '
+                        f'<span style="color:#E2E8F0;font-size:{fs}px;line-height:1.6;">'
+                        f'{self._inline(rest, fs)}</span></div>'
+                    )
+                else:
+                    parts.append(self._normal_line(s_esc, fs))
+
+            # ── Bullet list ───────────────────────────────
+            elif _re.match(r'^[-*•]\s+', s_esc):
+                content = self._inline(_re.sub(r'^[-*•]\s+', '', s_esc), fs)
+                parts.append(
+                    f'<div style="margin:2px 0 2px 12px;color:#DDE4FF;'
+                    f'font-size:{fs}px;line-height:1.6;">'
+                    f'<span style="color:#60A5FA;margin-right:6px;">•</span>'
+                    f'{content}</div>'
+                )
+
+            # ── Numbered list ─────────────────────────────
+            elif _re.match(r'^\d+\.\s+', s_esc):
+                m = _re.match(r'^(\d+)\.\s+(.*)', s_esc)
+                if m:
+                    num, content = m.group(1), self._inline(m.group(2), fs)
+                    parts.append(
+                        f'<div style="margin:2px 0 2px 8px;color:#DDE4FF;'
+                        f'font-size:{fs}px;line-height:1.6;">'
+                        f'<span style="color:#60A5FA;font-weight:bold;'
+                        f'margin-right:6px;min-width:18px;display:inline-block;">'
+                        f'{num}.</span>{content}</div>'
+                    )
+
+            # ── Normal line ───────────────────────────────
+            else:
+                parts.append(self._normal_line(s_esc, fs))
+
+            i += 1
+
+        return "".join(parts)
+
+    def _inline(self, text: str, fs: int) -> str:
+        """Render inline markdown: **bold**, `code`, *italic*."""
+        # **bold**
+        text = _re.sub(
+            r'\*\*(.+?)\*\*',
+            r'<span style="color:#F1F5F9;font-weight:bold;">\1</span>',
+            text
+        )
+        # `inline code`
+        text = _re.sub(
+            r'`([^`]+)`',
+            lambda m: (
+                f'<span style="background:rgba(30,50,90,0.8);'
+                f'color:#A5F3FC;font-family:Consolas,monospace;'
+                f'font-size:{fs-1}px;padding:0 3px;border-radius:3px;">'
+                f'{m.group(1)}</span>'
+            ),
+            text
+        )
+        # *italic*
+        text = _re.sub(
+            r'\*(.+?)\*',
+            r'<span style="color:#CBD5E1;font-style:italic;">\1</span>',
+            text
+        )
+        return text
+
+    def _normal_line(self, s_esc: str, fs: int) -> str:
+        content = self._inline(s_esc, fs)
+        return (
+            f'<div style="margin:1px 0;color:#DDE4FF;'
+            f'line-height:1.65;font-size:{fs}px;">{content}</div>'
+        )
+
+    def _on_done(self):
+        # Render the full buffered response with complete markdown support
+        self._render_response()
+        cur = self.output.textCursor()
+        cur.movePosition(cur.End)
+        cur.insertHtml(
+            '<div style="color:#2D3E60;margin:8px 0 4px;font-size:9px;">'
+            '────────────────────────</div>'
+        )
+        self.output.setTextCursor(cur)
+        QTimer.singleShot(100, lambda: self.output.verticalScrollBar().setValue(
+            self.output.verticalScrollBar().maximum()
+        ))
+        ts = datetime.datetime.now().strftime("%H:%M:%S")
+        self._set_status(f"✓ {ts}")
+        if self._worker and self._worker.full_response:
+            self._last_answer = self._worker.full_response
+            self._chat_history.append({
+                "ts":     ts,
+                "prov":   f"{self._worker.used_provider}:{self._worker.used_model}",
+                "source": self._last_source,
+                "q_type": self._last_q_type,
+                "q":      self._last_screen_text,
+                "a":      self._worker.full_response,
+            })
+            if len(self._chat_history) > 200:
+                self._chat_history.pop(0)
+
+            # Append assistant response to voice memory so follow-ups have context
+            if self._last_source == "voice":
+                self._voice_memory.append({
+                    "role": "assistant",
+                    "content": self._worker.full_response
+                })
+                if len(self._voice_memory) > self._voice_memory_max:
+                    self._voice_memory = self._voice_memory[-self._voice_memory_max:]
+
+        if self._queued_text:
+            queued = self._queued_text
+            self._queued_text = ""
+            self._start_query(queued, "auto")
+
+    def _on_ai_error(self, msg: str):
+        cur = self.output.textCursor()
+        cur.movePosition(cur.End)
+        cur.insertHtml(
+            f'<div style="color:#F87171;margin:5px 0;font-size:10px;">⚠ {msg}</div>'
+        )
+        self.output.setTextCursor(cur)
+        self._set_status("⚠ Error")
+
+    # ── History ──────────────────────────────────────────
+    def _show_history(self):
+        self.output.clear()
+        if not self._chat_history:
+            self.output.insertHtml(
+                '<div style="text-align:center;color:#A78BFA;margin:18px;">'
+                '📜 No history yet</div>'
+            ); return
+        self.output.insertHtml(
+            f'<div style="text-align:center;color:#60A5FA;font-weight:bold;'
+            f'font-size:13px;margin:8px 0;">📜 {len(self._chat_history)} sessions</div>'
+        )
+        for i, s in enumerate(reversed(self._chat_history), 1):
+            cur = self.output.textCursor(); cur.movePosition(cur.End)
+            cur.insertHtml(
+                f'<div style="background:rgba(22,32,56,0.5);padding:9px;'
+                f'margin:5px 0;border-radius:5px;border-left:3px solid #60A5FA;">'
+                f'<div style="color:#60A5FA;font-size:9px;margin-bottom:3px;">'
+                f'#{i} — {s["ts"]} — {s["prov"]}</div>'
+                f'<div style="color:#A78BFA;font-size:9px;">{s["q"][:110]}…</div>'
+                f'<div style="color:#CBD5E1;font-size:10px;">{s["a"][:190]}…</div>'
+                f'</div>'
+            )
+        self._set_status("History view")
+
+    def _clear(self):
+        self.output.clear(); self._chunk_buf = ""
+        self.output.insertHtml(
+            '<div style="text-align:center;color:#60A5FA;margin:18px;">'
+            '✨ Watching…</div>'
+        )
+        self._set_status("Cleared")
+
+    def _err(self, msg: str):
+        self.output.insertHtml(
+            f'<div style="color:#F87171;margin:5px 0;font-size:10px;">⚠ {msg}</div>'
+        )
+        self._set_status(f"⚠ {msg}")
+
+    def _set_status(self, msg: str):
+        self.status_lbl.setText(msg)
+
+    # ── Drag ─────────────────────────────────────────────
+    def mousePressEvent(self, e):
+        if not self._ctrl_pressed: e.ignore(); return
+        if (e.button() == Qt.LeftButton
+                and self.drag_bar.geometry().contains(e.pos())):
+            self._drag_pos = e.globalPos() - self.frameGeometry().topLeft()
+            self._dragging = True
+
+    def mouseMoveEvent(self, e):
+        if not self._ctrl_pressed: e.ignore(); return
+        if self._dragging and e.buttons() == Qt.LeftButton and hasattr(self,"_drag_pos"):
+            self.move(e.globalPos() - self._drag_pos)
+
+    def mouseReleaseEvent(self, e):
+        if not self._ctrl_pressed: e.ignore(); return
+        self._dragging = False
+
+    # ── Close ─────────────────────────────────────────────
+    def closeEvent(self, event):
+        self._save_history_md()
+        # Stop clipboard watcher
+        self._mode_clip   = False
+        self._clip_running = False
+        # Stop flush timer
+        if hasattr(self, "_flush_timer"):
+            self._flush_timer.stop()
+        if hasattr(self, "_ctrl_tmr"): self._ctrl_tmr.stop()
+        if self._auto_worker:          self._auto_worker.stop()
+        if self._voice_worker:         self._voice_worker.stop()
+        if self._ptt_worker:           self._ptt_worker.stop()
+        if self._worker and self._worker.isRunning(): self._worker.terminate()
+        _ocr_pool.shutdown(wait=False)
+        keyboard.unhook_all()
+        try:
+            mouse.unhook_all()
+        except Exception:
+            pass
+        super().closeEvent(event)
+
+    def _save_history_md(self):
+        if not self._chat_history:
+            return
+        try:
+            session_date = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+            filename = f"history_{session_date}.md"
+
+            ctx = self._ctx
+            lines = []
+
+            # ── Header ───────────────────────────────────
+            lines.append(f"# GhostOverlay Session — {session_date.replace('_', ' ')}\n")
+
+            if ctx.get("name") or ctx.get("company") or ctx.get("role"):
+                lines.append("## Session Info\n")
+                if ctx.get("name"):    lines.append(f"- **Candidate:** {ctx['name']}")
+                if ctx.get("company"): lines.append(f"- **Company:** {ctx['company']}")
+                if ctx.get("role"):    lines.append(f"- **Role:** {ctx['role']}")
+                lines.append(f"- **Profile:** {self._active_profile}")
+                lines.append(f"- **Questions answered:** {len(self._chat_history)}\n")
+
+            lines.append("---\n")
+
+            # ── Each Q&A entry ────────────────────────────
+            for i, entry in enumerate(self._chat_history, 1):
+                ts     = entry.get("ts", "")
+                prov   = entry.get("prov", "")
+                source = entry.get("source", "")
+                qtype  = entry.get("q_type", "")
+                q      = entry.get("q", "").strip()
+                a      = entry.get("a", "").strip()
+
+                src_icon = {"manual": "📸", "voice": "🎙", "auto": "🔄"}.get(source, "🔄")
+                type_label = QT_ICONS.get(qtype, qtype).replace("💻 ", "").replace("💡 ", "")
+
+                lines.append(f"## Q{i} — {ts}  `{type_label}`  {src_icon} {source}")
+                lines.append(f"> **Model:** {prov}\n")
+                lines.append("### Question\n")
+                lines.append(f"{q}\n")
+                lines.append("### Answer\n")
+                lines.append(f"{a}\n")
+                lines.append("---\n")
+
+            content = "\n".join(lines)
+
+            with open(filename, "w", encoding="utf-8") as f:
+                f.write(content)
+
+            print(f"[HISTORY] Saved → {filename}")
+        except Exception as exc:
+            print(f"[HISTORY] Save failed: {exc}")
+
+
+
+# ─────────────────────────────────────────────────────────
+#  Entry point
+# ─────────────────────────────────────────────────────────
+def main():
+    # Suppress HuggingFace symlink + auth warnings before any imports trigger them
+    import os, warnings
+    os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+    # Suppress cuDNN 9.x "Could not load symbol cudnnGetLibConfig" console print
+    os.environ.setdefault("CUDNN_LOGDEST_DBG", "NULL")
+    os.environ.setdefault("CUDNN_LOGINFO_DBG", "0")
+    warnings.filterwarnings("ignore", category=UserWarning, module="huggingface_hub")
+    warnings.filterwarnings("ignore", message=".*flatten_parameters.*")
+    warnings.filterwarnings("ignore", message=".*RNN module weights are not part.*")
+
+    print("=" * 62)
+    print("  GhostOverlay — GPU-Accelerated Ultimate Speed Edition")
+    print("=" * 62)
+
+    if sys.platform != "win32":
+        print("[ERROR] Windows required."); sys.exit(1)
+
+    check_windows_version()
+    if not check_admin():
+        print("[WARN] Not Administrator — stealth may be partial.")
+
+    # Initialise GPU + EasyOCR (blocking, done once before UI starts)
+    print("[INIT] Detecting GPU and loading OCR engine…")
+    _init_gpu()
+
+    try:
+        print(f"[OK] Tesseract {pytesseract.get_tesseract_version()}")
+    except pytesseract.TesseractNotFoundError:
+        if TEST_MODE:
+            print("[TEST] Skipping Tesseract check.")
+        elif not EASYOCR_AVAILABLE:
+            print("[ERROR] Neither EasyOCR nor Tesseract found.")
+            sys.exit(1)
+        else:
+            print("[OK] Tesseract not found but EasyOCR is active — continuing.")
+
+    ocr_engine = "EasyOCR (GPU)" if (EASYOCR_AVAILABLE and GPU_AVAILABLE) \
+            else "EasyOCR (CPU)" if EASYOCR_AVAILABLE \
+            else "Tesseract"
+
+    print(f"\n  OCR engine    : {ocr_engine}")
+    print(f"  Snap hotkey   : {SNAP_KEY}")
+    print(f"  Groq models   : {' -> '.join(GROQ_MODELS)}")
+    print(f"  Mistral models: {' -> '.join(MISTRAL_MODELS)}")
+    print(f"  Fallback chain: {' -> '.join(FALLBACK_CHAIN)}")
+    print(f"  Rate cooldown : {RATE_COOLDOWN}s per model")
+    print(f"  OCR scale     : {OCR_SCALE}x  (max {OCR_MAX_WIDTH}px wide)")
+    print(f"  Auto-detect   : {'ON' if AUTO_ENABLED else 'OFF'}"
+          f"  poll={AUTO_POLL}s  debounce={AUTO_DEBOUNCE}s\n")
+
+    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(True)
+
+    overlay = GhostOverlay()
+    overlay.show()
+
+    print("  Running — Ctrl+C or [x] to quit.\n")
+    sys.exit(app.exec_())
+
+
+if __name__ == "__main__":
+    main()
+
+

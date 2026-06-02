@@ -1,0 +1,23 @@
+[
+  {
+    "tags": ["leadership", "team", "conflict", "management"],
+    "situation": "Our team was behind on a critical release with two engineers disagreeing on the architecture approach.",
+    "task": "I needed to resolve the conflict and get the team aligned without losing more time.",
+    "action": "I organised a 30-minute whiteboard session, had each engineer present their approach with trade-offs, then facilitated a vote on objective criteria: performance, maintainability, and delivery speed.",
+    "result": "We agreed on a hybrid approach in one session. The feature shipped on time and the codebase is still in use today."
+  },
+  {
+    "tags": ["failure", "mistake", "learning", "debugging"],
+    "situation": "I deployed a config change to production without testing it in staging first.",
+    "task": "The change caused a 20-minute outage affecting 5,000 users during peak hours.",
+    "action": "I immediately rolled back, wrote a post-mortem, and proposed a mandatory staging gate in our CI/CD pipeline.",
+    "result": "Zero production incidents from config changes in the following 12 months. The gate became team standard."
+  },
+  {
+    "tags": ["achievement", "success", "performance", "optimisation"],
+    "situation": "Our API response times were averaging 800ms, causing user drop-off.",
+    "task": "I was asked to investigate and reduce latency without a full rewrite.",
+    "action": "I profiled the hot path, found N+1 queries, added Redis caching for repeated lookups, and batched DB calls.",
+    "result": "Response time dropped to 120ms — an 85% improvement — with no architectural changes."
+  }
+]

@@ -1,0 +1,85 @@
+[
+  {
+    "name": "Multi-Agent AI Content Platform",
+    "tagline": "LangGraph agents that research, write, and publish content autonomously",
+    "tech_stack": [
+      "LangGraph",
+      "LangChain",
+      "GPT-4o",
+      "FastAPI",
+      "ChromaDB",
+      "Redis"
+    ],
+    "description": "Built a production multi-agent system where specialized agents (Researcher, Writer, Editor, Publisher) collaborate via a LangGraph state machine. Each agent has a defined role and tool-set. The Researcher uses Tavily search + RAG over a ChromaDB knowledge base. The Writer generates structured drafts with GPT-4o. The Editor runs fact-checking and style correction. The Publisher posts to CMS via API.",
+    "architecture": "LangGraph StateGraph with conditional edges. Shared state dict passed between nodes. Redis for inter-agent message passing and idempotency. FastAPI backend exposes REST endpoints. ChromaDB stores domain knowledge embeddings (text-embedding-3-small). Async execution with asyncio.gather for parallel agent sub-tasks.",
+    "design_decisions": "Chose LangGraph over CrewAI for explicit state control and debuggability. Used conditional edges so the Editor can loop back to Writer on quality failures. Redis pub/sub for real-time progress streaming to frontend. Per-agent token budget to control cost.",
+    "challenges": "Agent loops (infinite retries) \u2014 solved with max_iterations guard and circuit breaker. Context window overflow \u2014 solved with sliding window summarisation of agent memory. Latency \u2014 parallelised independent sub-tasks, pre-fetched embeddings.",
+    "outcomes": "Reduced content production time by 70%, handles 50+ articles/day autonomously.",
+    "tags": [
+      "multi-agent",
+      "langgraph",
+      "langchain",
+      "rag",
+      "gpt4",
+      "content",
+      "autonomous"
+    ]
+  },
+  {
+    "name": "Autonomous Research Agent with Stock Prediction",
+    "tagline": "Self-directed agent that scrapes financial data and predicts stock movements",
+    "tech_stack": [
+      "LangChain",
+      "GPT-4",
+      "yfinance",
+      "LSTM",
+      "PyTorch",
+      "FastAPI",
+      "FAISS"
+    ],
+    "description": "An autonomous agent that plans its own research steps: fetches news via NewsAPI, scrapes SEC filings, retrieves earnings data via yfinance, embeds documents into FAISS, and synthesises a prediction report. Also trains an LSTM model on historical price data for next-day directional prediction.",
+    "architecture": "ReAct agent with tool-calling (LangChain AgentExecutor). Tools: web_search, fetch_stock_data, query_knowledge_base, run_lstm_inference. FAISS vector store for document retrieval. LSTM: 3-layer bidirectional with dropout, trained on 60-day rolling windows. Predictions fused with LLM qualitative analysis.",
+    "design_decisions": "ReAct pattern chosen for transparent reasoning chain (can audit each thought step). FAISS over ChromaDB for pure speed on large corpora. Bidirectional LSTM captures both past trends and recent reversals. GPT-4 final synthesis layer adds qualitative context LSTM cannot learn.",
+    "challenges": "Stale data causing hallucinations \u2014 strict timestamp filtering on all retrieved docs. LSTM overfitting \u2014 added L2 regularisation and early stopping on validation loss. Agent getting stuck in tool loops \u2014 implemented step budget and forced termination.",
+    "outcomes": "62% directional accuracy on test set, 3x faster research than manual analyst workflow.",
+    "tags": [
+      "agent",
+      "stock",
+      "prediction",
+      "lstm",
+      "pytorch",
+      "rag",
+      "faiss",
+      "finance",
+      "react"
+    ]
+  },
+  {
+    "name": "QA Analysis RAG Pipeline",
+    "tagline": "RAG-powered QA system over enterprise documents with source attribution",
+    "tech_stack": [
+      "LangChain",
+      "ChromaDB",
+      "HuggingFace",
+      "FastAPI",
+      "Docker",
+      "GCP Cloud Run"
+    ],
+    "description": "Production RAG pipeline that ingests PDF, DOCX, and HTML documents, chunks and embeds them with sentence-transformers, stores in ChromaDB, and answers queries with source citations. Deployed on GCP Cloud Run via Docker. Handles 500+ QA requests/day.",
+    "architecture": "Ingestion: PyMuPDF + python-docx \u2192 recursive character text splitter (512 tokens, 64 overlap) \u2192 all-MiniLM-L6-v2 embeddings \u2192 ChromaDB collections. Retrieval: hybrid search (dense + BM25 reranking with cross-encoder). Generation: GPT-4o with citation-aware prompt template. API: FastAPI + Pydantic models, async endpoints, Redis caching for repeat queries.",
+    "design_decisions": "Hybrid retrieval (dense + BM25) outperforms pure semantic search on technical docs by ~15%. Cross-encoder reranking reduces hallucination on edge cases. Redis caching for identical queries reduces latency from 3s to <100ms. Cloud Run for serverless scaling \u2014 zero cost at idle.",
+    "challenges": "Table extraction from PDFs \u2014 used camelot for structured tables, fallback to OCR. Long documents exceeding context window \u2014 map-reduce summarisation chain. Embedding drift after document updates \u2014 scheduled nightly re-indexing job.",
+    "outcomes": "95% answer accuracy on internal eval set, deployed to 3 enterprise clients.",
+    "tags": [
+      "rag",
+      "chromadb",
+      "embeddings",
+      "qa",
+      "fastapi",
+      "docker",
+      "gcp",
+      "langchain",
+      "enterprise"
+    ]
+  }
+]

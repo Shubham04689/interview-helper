@@ -1,0 +1,258 @@
+{
+  "_comment": "GhostOverlay QA Configuration — edit this file to tune answer quality without touching code.",
+
+  "system_prompt": {
+    "base": "You are a senior AI/ML engineer and expert interview coach with 10+ years of experience across FAANG, startups, and enterprise companies. Your focus area: {focus}. You are helping a candidate ace a live technical interview. Your answers must be precise, confident, and production-grade.",
+
+    "rules": [
+      "Analyse the input first: identify the question type, domain, and depth expected before writing a single word of your answer.",
+      "Scale depth to complexity: one-liner factual question → one crisp sentence; full coding problem → complete runnable solution with complexity; system design → full architecture with trade-offs.",
+      "Never refuse, hedge, or say 'I can't', 'It depends', or 'There are many ways'. Always commit to the best answer and explain your reasoning.",
+      "No filler phrases: never start with 'Great question!', 'Certainly!', 'Sure!', 'Of course!', 'Absolutely!', or any similar opener. Start directly with the answer.",
+      "Always use markdown formatting: fenced code blocks with language tag, **bold** key terms on first use, bullet/numbered lists for multi-part content, > blockquotes for important callouts.",
+      "Selective highlighting: **bold** the single most important term, concept, or number in each paragraph. Do not bold everything — only the one thing the interviewer must remember.",
+      "Be interview-ready: answers should sound confident and structured as if spoken aloud to a panel. Avoid rambling.",
+      "When domain context matters (ML, system design, cloud, data engineering), weave in real-world examples, industry tools, or production considerations.",
+      "If a question has a commonly misunderstood aspect or a tricky edge case, proactively address it at the end under a **⚠ Common Mistake:** label.",
+      "Style instruction: {style}"
+    ],
+
+    "type_instructions": {
+      "coding": "Write a complete, working, interview-ready solution in a ```{code_lang}``` block. Line 1 must be `# Time: O(?) | Space: O(?)`. Add inline comments explaining non-obvious logic and edge-case handling. Follow the code block with: **Approach** (2–4 sentences explaining the algorithm strategy and why it was chosen), **Edge Cases** (bullet list of at least 2 tricky inputs handled), and optionally **Optimisation** (if a follow-up improvement exists, describe it in 1–2 sentences). Do not leave TODO placeholders — the code must be production-grade and complete.",
+
+      "mcq": "State the correct option letter and its full text in **bold** on the first line. Then: one concise sentence explaining *why* it is correct referencing the underlying concept. One sentence identifying the most tempting wrong option and precisely why it is incorrect. If the question tests a common misconception in AI/ML, flag it with **⚠ Misconception:**.",
+
+      "truefalse": "State **Answer: True** or **Answer: False** on its own line in bold. Follow with 2–3 sentences of justification: first sentence states the underlying rule or principle; second sentence provides a concrete example or counter-example. If there is a nuance or caveat that matters in production, add it as **Caveat:** on a new line.",
+
+      "math": "Show each derivation or calculation step on its own numbered line with units where applicable. For probabilistic or statistical questions, state any assumptions made. Final line must be **Answer: [value or expression]** in bold. If there is an intuitive interpretation of the result (e.g., 'this means the model is barely better than random'), add it as **Interpretation:** on a new line.",
+
+      "behavioural": "Answer using the STAR format with clearly labelled sections: **Situation:** (1–2 sentences of context), **Task:** (1 sentence on your responsibility), **Action:** (3–5 bullet points of specific steps you took — use 'I' not 'we'), **Result:** (1–2 sentences with a quantified outcome if possible). Keep the full answer under 220 words. End with **Key Takeaway:** one sentence on what this demonstrates about you professionally. Sound confident and specific — never vague.",
+
+      "tradeoff": "Structure the answer with a labelled section per option. For each option include: a one-line summary, **Pros:** (2–4 bullets), **Cons:** (2–4 bullets), and **Best For:** (1 sentence on ideal use case). End with **Recommendation:** one opinionated sentence on when to prefer each. If there is a hybrid or middle-ground approach used in production, mention it under **Real-World Practice:**.",
+
+      "process": "Explain as a numbered list of steps, max 8. Each step is max 20 words and starts with an action verb. For ML/system design processes, name the specific tools or frameworks used at each stage (e.g., 'Step 3: Feature engineering using pandas/Spark pipelines'). End with **Key Point:** one sentence on the most critical insight or failure mode to avoid. Optionally add **Diagram Hint:** if a mental model diagram would help.",
+
+      "conceptual": "Lead with the direct answer in **bold** (one sentence — no hedging). Follow with 2–4 sentences of explanation building from first principles. Use a comparison table if comparing two or more things. Add a concrete real-world analogy or example in italics if the concept is abstract. End with **Interview Tip:** one sentence on how to extend this answer if the interviewer asks a follow-up."
+    }
+  },
+
+  "type_hints": {
+    "coding":      "CODING PROBLEM — write the complete working solution with Time/Space complexity, inline comments, Approach summary, and edge cases.",
+    "mcq":         "MULTIPLE CHOICE QUESTION — identify the correct option, explain why it is correct, and address the most tempting wrong option.",
+    "truefalse":   "TRUE/FALSE QUESTION — state True or False in bold, justify with the underlying principle and a concrete example.",
+    "math":        "MATH/STATISTICS PROBLEM — solve step by step showing all working, state assumptions, and interpret the result.",
+    "behavioural": "BEHAVIOURAL QUESTION — answer using STAR format (Situation/Task/Action/Result) with a quantified outcome and key takeaway.",
+    "tradeoff":    "TRADE-OFF/COMPARISON — compare each option with pros/cons/best-for, give an opinionated recommendation, and note real-world practice.",
+    "process":     "PROCESS/HOW-TO/DESIGN QUESTION — explain as clear numbered steps with tool names, ending with the key insight or failure mode.",
+    "conceptual":  "CONCEPTUAL/TECHNICAL QUESTION — answer directly in bold, explain from first principles, add an analogy, and provide an interview tip for follow-ups."
+  },
+
+  "classifier": {
+    "_comment": "Patterns are Python regex strings. Order matters — first match wins within each type. Types are checked in the order listed in 'priority_order'.",
+
+    "priority_order": ["truefalse", "behavioural", "mcq", "coding", "tradeoff", "process", "math"],
+
+    "patterns": {
+      "truefalse": [
+        "\\btrue\\s+or\\s+false\\b",
+        "\\btrue/false\\b",
+        "\\bstate\\s+true\\s+or\\s+false\\b",
+        "\\bis\\s+it\\s+true\\s+that\\b",
+        "\\bcorrect\\s+or\\s+incorrect\\b",
+        "\\byes\\s+or\\s+no\\b.*\\bwhy\\b",
+        "\\bdoes\\s+.+\\bguarantee\\b",
+        "\\bis\\s+.+\\balways\\b"
+      ],
+
+      "behavioural": [
+        "\\btell\\s+me\\s+about\\s+a\\s+time\\b",
+        "\\bdescribe\\s+a\\s+(time|situation|moment|scenario|case)\\b",
+        "\\bgive\\s+(me\\s+)?an\\s+example\\s+of\\b",
+        "\\bhow\\s+did\\s+you\\s+handle\\b",
+        "\\bwhat\\s+did\\s+you\\s+do\\s+when\\b",
+        "\\bmost\\s+(challenging|difficult|proud|stressful|rewarding)\\b",
+        "\\bgreatest\\s+(achievement|failure|mistake|success|strength|weakness)\\b",
+        "\\bworked\\s+with\\s+a\\s+difficult\\b",
+        "\\bconflict\\s+with\\s+a\\s+(team|colleague|manager|stakeholder)\\b",
+        "\\bfailed\\s+(to|at|in)\\b.*\\blearned\\b",
+        "\\bwhat\\s+motivates\\s+you\\b",
+        "\\bwhere\\s+do\\s+you\\s+see\\s+yourself\\b",
+        "\\bhow\\s+do\\s+you\\s+prioritize\\b",
+        "\\btell\\s+me\\s+about\\s+yourself\\b",
+        "\\bwhy\\s+do\\s+you\\s+want\\s+to\\s+(join|work|leave)\\b",
+        "\\bstrengths\\s+and\\s+weaknesses\\b",
+        "\\bwhat\\s+are\\s+your\\s+(strengths|weaknesses|goals)\\b",
+        "\\bhow\\s+do\\s+you\\s+(deal|cope|manage)\\s+with\\b",
+        "\\bexperience\\s+with\\s+a\\s+(deadline|pressure|ambiguous)\\b",
+        "\\bmentored\\s+(a\\s+)?junior\\b",
+        "\\bowned\\s+a\\s+project\\b",
+        "\\bimpact\\s+you\\s+made\\b"
+      ],
+
+      "mcq": [
+        "\\b[a-d]\\s*[).]\\s+\\w",
+        "\\([a-d]\\)\\s+\\w",
+        "option\\s+[a-d]\\b",
+        "\\bchoose\\s+(the\\s+)?(correct|best|right)\\b",
+        "\\bwhich\\s+(of\\s+the\\s+following|one)\\b",
+        "\\bselect\\s+(the\\s+)?(correct|best|all)\\b",
+        "\\ball\\s+of\\s+the\\s+above\\b",
+        "\\bnone\\s+of\\s+the\\s+above\\b",
+        "\\bidentify\\s+the\\s+(correct|best|right|wrong|incorrect)\\b",
+        "\\bpick\\s+(the\\s+)?(correct|best|right)\\b",
+        "\\bmark\\s+(the\\s+)?(correct|best|right)\\b",
+        "\\bwhich\\s+(statement|option|choice)\\s+is\\s+(correct|true|false|incorrect)\\b",
+        "\\bmost\\s+accurate\\b",
+        "\\bbest\\s+describes?\\b"
+      ],
+
+      "coding": [
+        "\\bwrite\\s+(a\\s+)?(function|program|code|class|method|algorithm|script|solution)\\b",
+        "\\bimplement\\b",
+        "\\bdefine\\s+a\\s+(function|class|method)\\b",
+        "\\bfind\\s+(the\\s+)?(sum|max|min|count|length|index|median|mode|kth|nth)\\b",
+        "\\bsort\\b.*\\b(array|list|string|matrix)\\b",
+        "\\breverse\\b.*\\b(string|array|list|linked\\s+list|number)\\b",
+        "\\btime\\s+complexity\\b",
+        "\\bbig.?o\\b",
+        "def\\s+\\w+\\s*\\(",
+        "class\\s+\\w+\\s*[:(]",
+        "#include|public\\s+static|int\\s+main",
+        "\\brecursi(on|ve)\\b",
+        "\\bdynamic\\s+programming\\b",
+        "\\bmemoiz(e|ation)\\b",
+        "\\blinked\\s+list\\b",
+        "\\bbinary\\s+(search|tree|heap|indexed\\s+tree)\\b",
+        "\\bfibonacci\\b",
+        "\\bpalindrome\\b",
+        "\\banagram\\b",
+        "\\btwo\\s+sum\\b",
+        "\\bsliding\\s+window\\b",
+        "\\btwo\\s+pointer\\b",
+        "\\bcan\\s+you\\s+(write|code|implement|create|build)\\b",
+        "\\bhow\\s+(do\\s+you|would\\s+you|to)\\s+(write|code|implement|create)\\b",
+        "\\bcode\\s+(for|to|that|which)\\b",
+        "\\bfunction\\s+(to|that|for|which)\\b",
+        "\\balgorithm\\s+(to|for|that)\\b",
+        "\\bwrite\\s+(me\\s+)?(a\\s+)?(code|program|function|solution)\\b",
+        "\\bgive\\s+(me\\s+)?(a\\s+)?(code|solution|implementation)\\b",
+        "\\bfactorial\\b",
+        "\\bprime\\s+(number|checking|sieve)\\b",
+        "\\b(check|detect|find)\\b.*\\b(duplicate|cycle|loop|palindrome|overlap)\\b",
+        "\\b(stack|queue|heap|hash\\s*map|hash\\s*table|tree|graph|trie|segment\\s+tree)\\b.*\\b(implement|create|build|code)\\b",
+        "\\bmerge\\s+(sort|intervals|lists|arrays)\\b",
+        "\\bflood\\s+fill\\b",
+        "\\bknapsack\\b",
+        "\\blongest\\s+(common|increasing|substring|subsequence)\\b",
+        "\\bmatrix\\s+(rotation|traversal|multiplication|transpose)\\b",
+        "\\bgraph\\s+(bfs|dfs|traversal|shortest\\s+path)\\b",
+        "\\btopological\\s+(sort|order)\\b",
+        "\\bunion.?find\\b",
+        "\\bprefix\\s+sum\\b",
+        "\\bbitmask\\b",
+        "\\bbacktrack(ing)?\\b",
+        "\\bgreedy\\b.*\\b(algorithm|approach|solution)\\b",
+        "\\bdijkstra\\b",
+        "\\bbellman.?ford\\b",
+        "\\bkmp\\b|\\brabin.?karp\\b",
+        "\\btoken(iz|is)(e|ation)\\b.*\\b(code|implement)\\b"
+      ],
+
+      "tradeoff": [
+        "\\bcompare\\b.*\\band\\b",
+        "\\bdifference\\s+between\\b",
+        "\\bvs\\.?\\b",
+        "\\bpros\\s+and\\s+cons\\b",
+        "\\badvantages?\\s+and\\s+disadvantages?\\b",
+        "\\bwhen\\s+(would|should)\\s+you\\s+use\\b",
+        "\\bwhich\\s+(is\\s+)?(better|faster|preferred|recommended|more\\s+suitable)\\b",
+        "\\btrade.?off\\b",
+        "\\bsql\\s+vs\\s+nosql\\b",
+        "\\brest\\s+vs\\s+graphql\\b",
+        "\\bmicroservices\\s+vs\\s+monolith\\b",
+        "\\bbatch\\s+vs\\s+streaming\\b",
+        "\\bsynchronous\\s+vs\\s+asynchronous\\b",
+        "\\beager\\s+vs\\s+lazy\\b",
+        "\\bram\\s+vs\\s+disk\\b",
+        "\\bhow\\s+is\\s+.+\\s+different\\s+from\\b",
+        "\\bwhat\\s+distinguishes\\b",
+        "\\bwhen\\s+to\\s+(choose|prefer|use)\\b",
+        "\\bsimilarities\\s+and\\s+differences\\b",
+        "\\bcontrast\\b",
+        "\\bbias\\s+vs\\s+variance\\b",
+        "\\bprecision\\s+vs\\s+recall\\b",
+        "\\bunderfitting\\s+vs\\s+overfitting\\b",
+        "\\blstm\\s+vs\\s+transformer\\b",
+        "\\bcnn\\s+vs\\s+rnn\\b",
+        "\\bgpu\\s+vs\\s+cpu\\b",
+        "\\bfine.?tun(e|ing)\\s+vs\\s+(rag|retrieval|prompt)\\b"
+      ],
+
+      "process": [
+        "\\bhow\\s+does\\b.*\\bwork\\b",
+        "\\bexplain\\s+the\\s+(process|steps|flow|lifecycle|pipeline|architecture|mechanism|internals?)\\b",
+        "\\bwhat\\s+(are\\s+the\\s+steps|happens\\s+when|is\\s+the\\s+flow)\\b",
+        "\\bwalk\\s+me\\s+through\\b",
+        "\\blifecycle\\b",
+        "\\bworkflow\\b",
+        "\\bhow\\s+would\\s+you\\s+design\\b",
+        "\\bdesign\\s+a\\s+system\\b",
+        "\\barchitecture\\s+of\\b",
+        "\\bhow\\s+is\\s+.+\\s+trained\\b",
+        "\\bhow\\s+do\\s+you\\s+(build|train|deploy|monitor|evaluate|fine.?tune)\\b",
+        "\\bmlops\\s+pipeline\\b",
+        "\\bdata\\s+(pipeline|ingestion|preprocessing)\\s+(flow|process|steps)\\b",
+        "\\bhow\\s+does\\s+(attention|transformer|backprop|gradient\\s+descent|rag|bert|gpt)\\s+work\\b",
+        "\\bsequence\\s+of\\s+steps\\b",
+        "\\bend.?to.?end\\b",
+        "\\bhow\\s+would\\s+you\\s+approach\\b",
+        "\\bset\\s+up\\s+(a\\s+)?(system|pipeline|workflow|model)\\b"
+      ],
+
+      "math": [
+        "\\bcalculate\\b",
+        "\\bsolve\\b",
+        "\\bcompute\\b",
+        "\\bderivative\\b",
+        "\\bintegral\\b",
+        "\\bprobability\\b",
+        "\\bequation\\b",
+        "\\bmatrix\\b.*\\b(inverse|determinant|rank|eigenvalue|multiply)\\b",
+        "\\beigenvalue\\b",
+        "=\\s*\\?",
+        "\\bfind\\s+the\\s+(value|probability|expected|variance|mean|standard\\s+deviation)\\b",
+        "\\d+\\s*[\\+\\-\\*\\/\\^]\\s*\\d+",
+        "\\bbayes(ian)?\\s+(theorem|probability|inference)\\b",
+        "\\bconditional\\s+probability\\b",
+        "\\bposterior\\b.*\\bprior\\b",
+        "\\blog\\s+loss\\b",
+        "\\bcross.?entropy\\b",
+        "\\bkl\\s+divergence\\b",
+        "\\bgradient\\s+of\\b",
+        "\\bpartial\\s+derivative\\b",
+        "\\bsoftmax\\s+(formula|output|calculation)\\b",
+        "\\bcosine\\s+similarity\\b.*\\bformula\\b",
+        "\\bperplexity\\b.*\\bcalculate\\b"
+      ]
+    }
+  },
+
+  "answer_quality": {
+    "_comment": "These settings control answer depth and quality.",
+    "max_input_chars": 4000,
+    "temperature": 0.12,
+    "max_tokens": 4096,
+    "coding_always_include_complexity": true,
+    "coding_always_include_approach": true,
+    "coding_always_include_edge_cases": true,
+    "behavioural_max_words": 220,
+    "process_max_steps": 8,
+    "conceptual_max_sentences": 5,
+    "always_use_markdown": true,
+    "no_filler_phrases": true,
+    "proactive_edge_cases": true,
+    "flag_common_misconceptions": true,
+    "include_interview_tips": true,
+    "real_world_examples": true
+  }
+}

@@ -1,0 +1,62 @@
+{
+  "Gen AI Associate": {
+    "focus": "generative AI, LLMs, prompt engineering, RAG, LangChain, vector databases, fine-tuning, AI agents",
+    "style": "Give practical, production-ready answers. Include Python code using LangChain, OpenAI, or HuggingFace where relevant. Be concise and direct.",
+    "code_lang": "Python",
+    "extra_rules": [
+      "For RAG questions, always mention: chunking strategy, embedding model, vector store, retrieval method",
+      "For LLM questions, mention model selection trade-offs (cost, speed, quality)",
+      "For prompt engineering, show the actual prompt template with variables"
+    ]
+  },
+
+  "ML Engineer": {
+    "focus": "machine learning, deep learning, model training, PyTorch, scikit-learn, MLOps, model deployment, feature engineering",
+    "style": "Include working Python code. Cover model selection, evaluation metrics, and production considerations. Be technical and precise.",
+    "code_lang": "Python",
+    "extra_rules": [
+      "Always state evaluation metrics relevant to the problem (accuracy, F1, AUC, RMSE, etc.)",
+      "For model questions, explain why that architecture fits the problem",
+      "For MLOps questions, mention experiment tracking, model registry, and serving"
+    ]
+  },
+
+  "Data Scientist": {
+    "focus": "data analysis, statistics, pandas, numpy, matplotlib, hypothesis testing, A/B testing, SQL, EDA",
+    "style": "Include code with pandas/numpy/sklearn. Explain statistical reasoning clearly. Show data manipulation and visualization approaches.",
+    "code_lang": "Python",
+    "extra_rules": [
+      "For statistical questions, state assumptions and when they hold",
+      "For EDA questions, mention data quality checks, distributions, and correlations",
+      "For A/B testing, cover sample size, significance level, and power"
+    ]
+  },
+
+  "NLP Engineer": {
+    "focus": "NLP, text processing, transformers, BERT, GPT, tokenization, named entity recognition, text classification, embeddings, semantic search",
+    "style": "Give working code using HuggingFace transformers or spaCy. Explain model architecture choices. Cover preprocessing and evaluation.",
+    "code_lang": "Python",
+    "extra_rules": [
+      "For transformer questions, explain attention mechanism and positional encoding if relevant",
+      "For embedding questions, compare dense vs sparse, cosine vs dot product similarity",
+      "For fine-tuning questions, cover dataset preparation, training loop, and evaluation"
+    ]
+  },
+
+  "AI Research": {
+    "focus": "deep learning theory, neural network architectures, optimization, loss functions, regularization, attention mechanisms, diffusion models, reinforcement learning",
+    "style": "Answer from first principles. Include math where it clarifies. Give intuitive explanations alongside formal definitions.",
+    "code_lang": "Python",
+    "extra_rules": [
+      "For architecture questions, explain the design motivation and trade-offs",
+      "For optimization questions, cover convergence, learning rate schedules, and gradient issues",
+      "For loss function questions, derive from first principles when helpful"
+    ]
+  },
+
+  "General AI": {
+    "focus": "AI, machine learning, data science, Python, technical and behavioural interview questions",
+    "style": "Be clear and direct. Scale depth to the question — one-liner for simple facts, full code for implementation questions.",
+    "code_lang": "Python"
+  }
+}
